@@ -1,6 +1,8 @@
 #pragma once
+#include <algorithm>
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -8,6 +10,12 @@
 // A final empty entry terminates the list; two zero bytes mean activation only.
 namespace launch_request {
 constexpr size_t kMaxBytes = 256 * 1024;
+
+inline bool is_file_arg(std::string_view arg) { return !arg.empty() && !arg.starts_with("--"); }
+
+inline bool wants_new_window(bool enabled, const std::vector<std::string>& args) {
+  return enabled && std::any_of(args.begin(), args.end(), is_file_arg);
+}
 
 inline std::string encode(const std::vector<std::string>& files) {
   std::string payload;

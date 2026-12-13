@@ -538,6 +538,7 @@
   "settings.strength_desc": "wie weit das Licht um das Fenster reicht",
   "settings.smooth_desc": "Schwenks ohne Ruckeln, wenn Film und Bildschirm verschiedene Takte haben",
   "settings.even_volume_desc": "Explosionen leiser, Stimmen gleich laut; nur bei Filmen",
+  "settings.open_in_new_window": "Dateien in neuen Fenstern öffnen",
   "settings.chapters_desc": "Markierungen auf der Zeitleiste, die Liste unter ··· und Bild↑ / Bild↓ zum Springen",
   "settings.size_desc": "die Größe von Tasten, Menüs und Texten",
   "settings.controls_bg_desc": "die Bedienelemente auf dunklem Grund oder frei über dem Bild",

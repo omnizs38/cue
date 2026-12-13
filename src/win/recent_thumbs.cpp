@@ -151,7 +151,7 @@ bool RecentThumbs::write_picture(const std::filesystem::path& dir, const std::st
   if (jpg.empty()) return false;
   const auto dst = dir / thumb_file_name(normalize_path(path));
   auto tmp = dst;
-  tmp += L".tmp";
+  tmp += process_file_suffix() + L".tmp";
   bool ok = false;
   {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);

@@ -2,7 +2,9 @@
 
 ## Playback
 
-Open a file with `Ctrl+O`, drag it onto Cue, or use File Explorer's **Open with** menu. Cue uses one window: opening another file replaces the current media and saves its position. Launching Cue again brings that window forward. Each file gives the window a comfortable shape for its picture (a square window gets a bigger control bar, so it is not lost under a tall picture); a maximized window stays maximized (the new shape is where it goes when restored), and so does full screen.
+Open a file with `Ctrl+O`, drag it onto Cue, or use File Explorer's **Open with** menu. By default Cue uses one window: opening another file replaces the current media and saves its position. Launching Cue without a file brings the main window forward. Each file gives the window a comfortable shape for its picture (a square window gets a bigger control bar, so it is not lost under a tall picture); a maximized window stays maximized (the new shape is where it goes when restored), and so does full screen.
+
+Turn on **Settings → open files in new windows** to keep the current file open when you open another from File Explorer or pass it to `Cue.exe`. **Ctrl+O**, drag and drop, and the queue still use the window you are in. The phone remote stays with the main window.
 
 Cue plays common video formats through libmpv, including MKV, MP4, MOV, WebM, and AVI. Audio-only MP4, OGG, Opus, MP3, M4A, AAC, WAV, and FLAC show a pixel spectrum visualization: the bass rises in the middle, higher frequencies spread to both sides, and bars fall back slowly. Album artwork does not prevent audio mode. If visualization initialization fails, Cue retries without it.
 

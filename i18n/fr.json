@@ -539,6 +539,7 @@
   "settings.strength_desc": "jusqu'où la lumière s'étend autour de la fenêtre",
   "settings.smooth_desc": "des panoramiques sans saccades quand le film et l'écran n'ont pas le même rythme",
   "settings.even_volume_desc": "les explosions moins fortes, les voix au même niveau ; films seulement",
+  "settings.open_in_new_window": "ouvrir les fichiers dans de nouvelles fenêtres",
   "settings.chapters_desc": "des repères sur la barre de temps, la liste dans ··· et pg.préc / pg.suiv pour passer de l'un à l'autre",
   "settings.size_desc": "la taille des boutons, des menus et des textes",
   "settings.controls_bg_desc": "les commandes sur un fond sombre, ou libres sur l'image",

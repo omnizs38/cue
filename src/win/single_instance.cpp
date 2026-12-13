@@ -19,7 +19,7 @@ void SingleInstance::release() {
   owned_ = false;
 }
 
-SingleInstance::Result SingleInstance::route(const std::vector<std::string>& args) {
+SingleInstance::Result SingleInstance::route(const std::vector<std::string>& args, bool open_in_new_window) {
   // Local scopes this to the interactive Windows session. Ownership survives
   // startup and is automatically released by Windows after a crash.
   mutex_ = CreateMutexW(nullptr, FALSE, L"Local\\tinyoffice.Cue.instance.v1");
@@ -30,10 +30,11 @@ SingleInstance::Result SingleInstance::route(const std::vector<std::string>& arg
     return Result::Primary;
   }
   if (wait != WAIT_TIMEOUT) return Result::Error;
+  if (launch_request::wants_new_window(open_in_new_window, args)) return Result::Separate;
 
   std::vector<std::string> files;
   for (const auto& arg : args) {
-    if (arg.empty() || arg.rfind("--", 0) == 0) continue;
+    if (!launch_request::is_file_arg(arg)) continue;
     std::wstring path = widen(arg);
     // The existing process may have a different working directory. Preserve
     // URLs and resolve relative local filenames before crossing the boundary.
@@ -53,7 +54,10 @@ SingleInstance::Result SingleInstance::route(const std::vector<std::string>& arg
   // that window, or take ownership if its process exits during startup.
   const ULONGLONG deadline = GetTickCount64() + 10000;
   do {
-    if (HWND target = FindWindowW(L"tinyoffice.Cue", nullptr)) {
+    // Keep the original window class for setup/uninstall; only the primary takes hand-offs.
+    HWND target = nullptr;
+    while ((target = FindWindowExW(nullptr, target, L"tinyoffice.Cue", nullptr))) {
+      if (GetPropW(target, kSeparateWindowProp)) continue;
       DWORD pid = 0;
       GetWindowThreadProcessId(target, &pid);
       if (pid) AllowSetForegroundWindow(pid);

@@ -166,7 +166,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
   }
   // the interface language, once per start: the saved choice, else Windows' display languages
-  apply_ui_language(saved_language_pref(data_dir() + L"\\state.json"), windows_ui_languages());
+  const auto state_path = data_dir() + L"\\state.json";
+  apply_ui_language(saved_language_pref(state_path), windows_ui_languages());
   for (auto& a : args) {
     if (a == "--register") {
       std::string err;
@@ -176,7 +177,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   }
 
   SingleInstance instance;
-  auto route = instance.route(args);
+  const auto route = instance.route(args, Store::saved_open_in_new_window(state_path));
   if (route == SingleInstance::Result::Forwarded) {
     // (1.5, QA) said in the log before leaving: which Cue started, and that the one already open
     // took over (it used to leave without a word, and a test build seemed not to have opened)
@@ -195,7 +196,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
   if (FAILED(OleInitialize(nullptr))) return 1;  // drag & drop + file dialog
   static App app;  // lives for the whole process
-  app.set_instance(&instance);
+  app.set_instance(&instance, route == SingleInstance::Result::Separate);
   int code = 1;
   if (app.init(inst, args, show)) code = app.run();
   OleUninitialize();

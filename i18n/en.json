@@ -539,6 +539,7 @@
   "settings.strength_desc": "how far the light reaches around the window",
   "settings.smooth_desc": "pans without judder when the film and the screen run at different rates",
   "settings.even_volume_desc": "explosions quieter, the voices at the same level; films only",
+  "settings.open_in_new_window": "open files in new windows",
   "settings.chapters_desc": "marks on the timeline, the list in ··· and page up / page down to jump between them",
   "settings.size_desc": "the size of the buttons, menus and words",
   "settings.controls_bg_desc": "the controls on a dark sheet, or loose over the picture",

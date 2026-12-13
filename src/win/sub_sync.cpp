@@ -409,7 +409,7 @@ bool SubSyncer::run_helper(const Job& job, Answer& a) {
   wchar_t exe[32768]{};
   const DWORD len = GetModuleFileNameW(nullptr, exe, 32768);
   if (!len || len >= 32768) return false;
-  const std::wstring result = folder_ + L"\\" + widen(subsync::kScratch);
+  const std::wstring result = folder_ + L"\\sub-sync" + process_file_suffix() + L".tmp";
   // (1.5, 8/12) a name never used before (subsync::copy_stem: the session's number alone repeated
   // from one start to the next, and a film opened with another one's lines)
   FILETIME ft{};

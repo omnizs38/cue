@@ -4,6 +4,10 @@
 
 int main() {
   using namespace launch_request;
+  assert(!wants_new_window(false, {"C:\\Vídeos\\clip.mp4"}));
+  assert(!wants_new_window(true, {}));
+  assert(!wants_new_window(true, {"--log", "", "--news"}));
+  assert(wants_new_window(true, {"--log", "C:\\Vídeos\\clip.mp4"}));
   std::vector<std::string> decoded;
   for (const std::vector<std::string>& files : std::vector<std::vector<std::string>>{
       {}, {"C:\\Videos\\clip.mp4"}, {"C:\\Vídeos\\ação 你好 🎬.mkv", "C:\\Legendas\\pt br.srt"},

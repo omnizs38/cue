@@ -1916,6 +1916,7 @@ void PlayView::build_rows() {
     itf->right = interface_value(in, true);
     // (the home's own choice, here since 15/11: it was in the "..." of the recents)
     R(RK::Toggle, R_HOME_COVERS, tr(str::home_show_pictures))->checked = in.home_covers;
+    if (in.new_window_available) R(RK::Toggle, R_OPEN_IN_NEW_WINDOW, tr(str::settings_open_in_new_window))->checked = in.open_in_new_window;
     R(RK::Separator, R_NONE);
     Row* lang = R(RK::Submenu, R_LANGUAGE, tr(str::more_language));
     lang->icon = "globe";
@@ -2001,6 +2002,7 @@ void PlayView::build_rows() {
         appearance->checked = !in.controls_free;
       }
     }
+    if (in.new_window_available) R(RK::Toggle, R_OPEN_IN_NEW_WINDOW, tr(str::settings_open_in_new_window))->checked = in.open_in_new_window;
     R(RK::Separator, R_NONE);
     Row* lang = R(RK::Submenu, R_LANGUAGE, tr(str::more_language));
     lang->icon = "globe";
@@ -2292,7 +2294,7 @@ bool PlayView::big_panel() const { return big_panel(panel_); }
 // or what the rows say can change.
 int PlayView::big_width() {
   const std::string key = std::string(i18n::tag(i18n::language())) + (anchored_ ? "h" : "") + (in.audio_only ? "a" : "v") + (in.settings_examples ? "e" : "") +
-                          (in.ambient_available ? "l" : "") + (in.remote_available ? "r" : "") + in.update_label + "|" +
+                          (in.ambient_available ? "l" : "") + (in.remote_available ? "r" : "") + (in.new_window_available ? "w" : "") + in.update_label + "|" +
                           std::to_string((int)style_caps(in.style, in.kind).font) + std::to_string((int)in.kind);
   if (key == big_key_ && big_w_ > 0) return big_w_;
   const Panel keep = panel_;
@@ -4724,6 +4726,13 @@ void PlayView::panel_adjust(int row, int dir, double now) {
     case R_DELAY: delay_step(dir, now); break;
     case R_SUB_TOGGLE: if ((dir > 0) != r.checked) { act(PA::SubVisible, dir > 0 ? 1 : 0); sw_.target = dir > 0 ? 1 : 0; tsw_[R_SUB_TOGGLE].target = sw_.target; } break;
     case R_AMBIENT: if ((dir > 0) != r.checked) { act(PA::Ambient, dir > 0 ? 1 : 0); sw_.target = dir > 0 ? 1 : 0; tsw_[R_AMBIENT].target = sw_.target; } break;
+    case R_OPEN_IN_NEW_WINDOW:
+      if ((dir > 0) != r.checked) {
+        in.open_in_new_window = r.checked = dir > 0;
+        tsw_[R_OPEN_IN_NEW_WINDOW].target = r.checked ? 1 : 0;
+        act(PA::OpenInNewWindow, r.checked ? 1 : 0);
+      }
+      break;
     case R_HOME_COVERS: if ((dir > 0) != r.checked) { act(PA::HomeCovers, dir > 0 ? 1 : 0); in.home_covers = r.checked = dir > 0; tsw_[R_HOME_COVERS].target = dir > 0 ? 1 : 0; layout_rows(); panel_dirty_ = true; } break;
     case R_COVER_TILT: if ((dir > 0) != r.checked) { act(PA::CoverTilt, dir > 0 ? 1 : 0); in.cover_tilt = dir > 0; sw_.target = dir > 0 ? 1 : 0; tsw_[R_COVER_TILT].target = sw_.target; } break;
     case R_MUTE: if ((dir > 0) != r.checked) { act(PA::ToggleMute); tsw_[R_MUTE].target = dir > 0 ? 1 : 0; } break;
@@ -4973,6 +4982,11 @@ void PlayView::panel_click(int row, int part, int x, double now) {
       break;
     case R_SPEED_CHIPS: if (part >= 0 && part < 6) set_speed(kSpeedChips[part]); break;
     case R_AMBIENT: act(PA::Ambient, r.checked ? 0 : 1); sw_.target = r.checked ? 0 : 1; tsw_[R_AMBIENT].target = sw_.target; break;
+    case R_OPEN_IN_NEW_WINDOW:
+      in.open_in_new_window = r.checked = !r.checked;
+      tsw_[R_OPEN_IN_NEW_WINDOW].target = r.checked ? 1 : 0;
+      act(PA::OpenInNewWindow, r.checked ? 1 : 0);
+      break;
     case R_HOME_COVERS: act(PA::HomeCovers, r.checked ? 0 : 1); in.home_covers = r.checked = !r.checked; tsw_[R_HOME_COVERS].target = in.home_covers ? 1 : 0; layout_rows(); panel_dirty_ = true; break;
     case R_COVER_TILT: act(PA::CoverTilt, r.checked ? 0 : 1); in.cover_tilt = !r.checked; sw_.target = r.checked ? 0 : 1; tsw_[R_COVER_TILT].target = sw_.target; break;
     case R_CONTROLS_FREE: hold_panel_place(); act(PA::ControlsFree, r.checked ? 1 : 0); r.checked = !r.checked; tsw_[R_CONTROLS_FREE].target = r.checked ? 1 : 0; break;

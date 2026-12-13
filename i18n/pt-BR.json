@@ -539,6 +539,7 @@
   "settings.strength_desc": "até onde a luz chega ao redor da janela",
   "settings.smooth_desc": "panorâmicas sem trancos quando o filme e a tela têm ritmos diferentes",
   "settings.even_volume_desc": "explosões mais baixas, as falas no mesmo volume; só em filmes",
+  "settings.open_in_new_window": "abrir arquivos em novas janelas",
   "settings.chapters_desc": "marcas na linha do tempo, a lista no ··· e page up / page down para pular entre eles",
   "settings.size_desc": "o tamanho dos botões, dos menus e dos textos",
   "settings.controls_bg_desc": "os controles sobre uma faixa escura, ou soltos sobre a imagem",

@@ -136,11 +136,12 @@ int main() {
   {
     Store base; base.touch("C:\\a.mkv", 100, t0); assert(base.save(path));
     Store held; assert(held.load(path));
-    held.save_blocked = true; held.blocked_base = held.json();
+    held.save_blocked = true; std::string baseline = held.json(), saved;
     held.show_recents = false;
     held.touch("C:\\sessao.mkv", 100, t0 + 6);
-    assert(held.unblock(path));
-    assert(!held.show_recents && held.recents.size() == 2 && held.find("C:\\sessao.mkv") && held.find("C:\\a.mkv"));
+    assert(held.save_changes(path, baseline, saved));
+    Store merged; assert(merged.load(path));
+    assert(!merged.show_recents && merged.recents.size() == 2 && merged.find("C:\\sessao.mkv") && merged.find("C:\\a.mkv"));
   }
   ++n;
 

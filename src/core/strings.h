@@ -525,6 +525,7 @@ enum Id : uint16_t {
   settings_strength_desc,
   settings_smooth_desc,
   settings_even_volume_desc,
+  settings_open_in_new_window,
   settings_chapters_desc,
   settings_size_desc,
   settings_controls_bg_desc,

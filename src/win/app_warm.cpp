@@ -33,6 +33,7 @@ std::string first_line(const std::filesystem::path& p) {
 // it comes first; if the film loses frames anyway, it ends (warm_watch_drops). While it runs, the
 // same timer watches it once a second.
 void App::warm_shaders_check() {
+  if (separate_window_) { KillTimer(hwnd_, T_WARM); return; }
   if (closing_app_ || !mpv_ok_) { KillTimer(hwnd_, T_WARM); return; }
   if (warm_proc_) {
     DWORD code = STILL_ACTIVE;

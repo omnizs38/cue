@@ -20,7 +20,7 @@ The UI thread owns application state and rendering. An engine thread loads libmp
 
 The video occupies a child window. Mouse events are forwarded without blocking the engine; keyboard bindings reach the UI through mpv. Engine events wake the Win32 loop through `PostMessage`, with bounded batches to keep it responsive. Commands are asynchronous and seeking allows only one request in flight.
 
-`SingleInstance` holds a per-session mutex, released by `quit_now` once the state is saved (the window is hidden first, with Windows' own closing animation; the engine ends behind it). Later launches send UTF-8 paths through `WM_COPYDATA` and exit before loading the engine. Requests received during startup wait in `pending_open_`. Preview-host and registration helper modes bypass this path.
+`SingleInstance` holds a per-session mutex, released by `quit_now` once the state is saved (the window is hidden first, with Windows' own closing animation; the engine ends behind it). By default later launches send UTF-8 paths through `WM_COPYDATA` and exit before loading the engine. With **open files in new windows** enabled, launches with a path start independently; the main window still handles launches without a file and owns the phone remote. Requests received during startup wait in `pending_open_`. Preview-host and registration helper modes bypass this path.
 
 Number keys 0–9 jump to 0–90% of a finite-duration video using the existing asynchronous exact-seek path, regardless of length. Mini players, music, open panels, modifiers, active drags/transitions and inactive/loading native windows reject these jumps. Win32 and mpv bindings cover both number rows; mpv uses `nonrepeatable` bindings and Win32 rejects held-key repeats. Ctrl+0 keeps its interface-size reset. The shortcut sheet documents the video-only keys.
 
@@ -66,7 +66,7 @@ The page (`assets/remote/index.html`) is embedded by `tools/gen_remote_page.py` 
 
 ## Persistence and lifecycle
 
-`SettingsStore` uses schema 2 (`prefs`, `session`, `media`), migration, defaults, atomic writes, a backup, and a 400 ms debounce. Immutable snapshots are saved by one worker at a time. Per-media state includes position, duration, selected tracks/languages, subtitle delay, visibility, and style.
+`SettingsStore` uses schema 2 (`prefs`, `session`, `media`), migration, defaults, atomic writes, a backup, and a 400 ms debounce. Immutable snapshots are saved by one worker at a time per window. On Windows, an exclusive file handle serializes read–merge–replace across windows. Only changes since the window’s last snapshot are applied, and recent media are merged by path. Per-media state includes position, duration, selected tracks/languages, subtitle delay, visibility, and style.
 
 State lives in `%APPDATA%\tinypeep\Cue` (moved once from `tinyoffice\Cue` by the running Cue, `migrate_data_dir`; registry ProgIDs, the mutex and window classes keep their `tinyoffice` names, so associations and the update handoff stay intact). Font and “Open with” registration run after startup. Compatible compiled shaders are cached. `cue.log` records startup milestones; verbose mpv logging requires `--log`.
 

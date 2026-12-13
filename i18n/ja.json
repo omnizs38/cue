@@ -532,6 +532,7 @@
   "settings.strength_desc": "光がウィンドウのまわりにどこまで届くか",
   "settings.smooth_desc": "映画と画面のリズムが違っても、パンがカクつきません",
   "settings.even_volume_desc": "爆発音を抑え、セリフの音量はそのまま。映画のみ",
+  "settings.open_in_new_window": "ファイルを新しいウィンドウで開く",
   "settings.chapters_desc": "タイムラインの区切り、··· の一覧、pgup / pgdn での移動",
   "settings.size_desc": "ボタン、メニュー、文字の大きさ",
   "settings.controls_bg_desc": "操作バーを暗い帯の上に、または映像の上にそのまま",

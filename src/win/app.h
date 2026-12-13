@@ -84,7 +84,7 @@ bool audio_path(const std::string& path, int wait_ms = 0);
 
 class App {
  public:
-  void set_instance(SingleInstance* s) { instance_ = s; }  // released as soon as everything is saved, on leaving
+  void set_instance(SingleInstance* s, bool separate) { instance_ = s; separate_window_ = separate; }
   bool init(HINSTANCE inst, const std::vector<std::string>& args, int show);
   int run();
 
@@ -103,6 +103,8 @@ class App {
   std::string engine_err_;
   Store store_;
   std::filesystem::path state_path_, data_dir_;
+  std::string saved_base_, saving_base_;  // the last saved snapshot and the in-flight worker's result
+  bool separate_window_ = false;
   HomeView home_;
   OnboardingView ob_;      // first run: shown in the home's place until finished
   bool onboarding_ = false;

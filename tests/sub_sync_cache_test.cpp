@@ -264,7 +264,7 @@ int main() {
     // the helper's files are the same names: its samples from kScratchSamples, the app's answer from kScratch
     assert(c.find("scratch_ + widen(subsync::kScratchSamples[i ? 1 : 0])") != std::string::npos);
     assert(c.find("L\".a.pcm\"") == std::string::npos && c.find("L\".b.pcm\"") == std::string::npos);
-    assert(c.find("folder_ + L\"\\\\\" + widen(subsync::kScratch)") != std::string::npos);
+    assert(c.find("folder_ + L\"\\\\sub-sync\" + process_file_suffix() + L\".tmp\"") != std::string::npos);
     // the helper holds the lock before its first scratch file and to its end (declared before the
     // engine: let go after the engine deleted its samples and after the answer is written)
     const size_t held = c.find("subsync_scratch::Lock scratch;"), took = c.find("!scratch.take(subsync_scratch::kHelperWait)) return 4;");

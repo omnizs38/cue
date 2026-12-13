@@ -217,8 +217,9 @@ def manifest(version, video, audio, port_lo, port_hi, test=False):
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-  IgnorableNamespaces="uap desktop2 rescap">
+  IgnorableNamespaces="uap desktop2 desktop4 rescap">
   <Identity Name={quoteattr(ident["name"])} Publisher={quoteattr(ident["publisher"])} Version="{version}" ProcessorArchitecture="x64"/>
   <Properties>
     <DisplayName>{escape(ident["display_name"])}</DisplayName>
@@ -232,7 +233,7 @@ def manifest(version, video, audio, port_lo, port_hi, test=False):
 {res}
   </Resources>
   <Applications>
-    <Application Id="{APP_ID}" Executable="Cue.exe" EntryPoint="Windows.FullTrustApplication">
+    <Application Id="{APP_ID}" Executable="Cue.exe" EntryPoint="Windows.FullTrustApplication" desktop4:SupportsMultipleInstances="true">
       <uap:VisualElements DisplayName={quoteattr(start)} Description={quoteattr(DESCRIPTION)} BackgroundColor="{TILE_BACKGROUND}"
         Square150x150Logo="Assets\\Square150x150Logo.png" Square44x44Logo="Assets\\Square44x44Logo.png">
         <uap:DefaultTile ShortName={quoteattr(start)}/>

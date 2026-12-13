@@ -45,7 +45,7 @@
 - **New in 1.5:** picture controls. Brightness, contrast, intensity, and sharpness, for one film or as your default.
 - Dynamic ambient lighting that follows the scene.
 - Audio-only playback with a pixel spectrum visualization that follows the music.
-- One window, saved playback positions, and on-demand timeline previews.
+- One window by default (with an option to open Explorer files in new windows), saved playback positions, and on-demand timeline previews.
 - Up next: a temporary file/folder queue one click away in the control bar, shared with the phone remote. **New in 1.5:** the next episode plays by itself, and the queue shows the folder's whole season in order.
 - Eight languages, selected automatically from Windows or changed in the app.
 - A phone remote with a throwback click wheel: pair with a QR code, no app to install. Time, volume and up next modes.

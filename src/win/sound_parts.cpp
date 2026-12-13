@@ -346,12 +346,7 @@ void SoundFinder::save_locked() {
   while (found_.size() > 3000) found_.erase(found_.begin());
   std::string text;
   for (auto& [id, parts] : found_) text += id + "\t" + parts + "\n";
-  const std::wstring path = folder_ + L"\\sound-parts.txt", tmp = path + L".tmp";
-  {
-    std::ofstream f(std::filesystem::path(tmp), std::ios::binary | std::ios::trunc);
-    if (!f.write(text.data(), (std::streamsize)text.size())) return;
-  }
-  MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+  write_whole_file(std::filesystem::path(folder_) / L"sound-parts.txt", text, process_file_suffix() + L".tmp");
 }
 
 void SoundFinder::keep_identity_locked(const std::string& path, const std::string& id) {
@@ -425,7 +420,7 @@ bool SoundFinder::prints_of(const std::string& path, bool tail, double dur, intr
     for (auto& [k, p] : prints_) if (k == id) { out = *p; return true; }
   }
   // the helper (run_sound_helper: this same Cue.exe, without a window, in a job that ends with Cue)
-  const std::wstring result = folder_ + L"\\sound-print.tmp";
+  const std::wstring result = folder_ + L"\\sound-print" + process_file_suffix() + L".tmp";
   DeleteFileW(result.c_str());
   std::wstring cmd = L"--sound-print \"" + result + L"\" \"" + widen(path) + L"\" " +
                      (tail ? L"tail " + std::to_wstring((long long)std::llround(dur * 1000)) : std::wstring(L"head 0"));

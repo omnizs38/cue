@@ -65,7 +65,8 @@ int main() {
     { Store b; b.volume=40; b.language="pt-BR"; b.onboarded=true; b.recents.push_back({}); b.recents[0].path="old.mkv"; b.recents[0].last=10; assert(b.save(bak)); }
     std::filesystem::create_directories(held);  // held: cannot be read
     Store s; assert(!s.load(held) && s.save_blocked && s.volume==40);
-    assert(!s.unblock(held) && s.save_blocked);  // still held
+    std::string base = s.json(), saved;
+    assert(!s.save_changes(held, base, saved) && saved.empty());  // still held
     s.volume=77;                                  // changed in this session
     RecentItem played; played.path="new.mkv"; played.last=30; played.pos=12; s.recents.insert(s.recents.begin(),played);
     std::filesystem::remove(held);
@@ -75,11 +76,9 @@ int main() {
       r.recents.push_back({}); r.recents[1].path="old.mkv"; r.recents[1].last=10; r.recents[1].pos=5;
       std::string o=r.json(); std::ofstream f(held,std::ios::binary); f<<o;
     }
-    assert(s.unblock(held) && !s.save_blocked && s.load_status=="unblocked");
-    assert(s.volume==77 && s.language=="en");     // mine where I changed it, the file's elsewhere
-    assert(s.recents.size()==3 && s.recents[0].path=="new.mkv" && s.recents[1].path=="other.mkv" && s.recents[2].path=="old.mkv" && s.recents[2].pos==5);
-    assert(s.save(held));
-    Store again; assert(again.load(held) && again.volume==77 && again.language=="en" && again.recents.size()==3);
+    assert(s.save_changes(held, base, saved));
+    Store again; assert(again.load(held) && again.volume==77 && again.language=="en");
+    assert(again.recents.size()==3 && again.recents[0].path=="new.mkv" && again.recents[1].path=="other.mkv" && again.recents[2].path=="old.mkv" && again.recents[2].pos==5);
   }
 #ifdef _WIN32
   // (pull request #29, omnizs38) A file held with no sharing for a moment (a scanner, the indexer,

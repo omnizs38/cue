@@ -533,6 +533,7 @@
   "settings.strength_desc": "光在窗口四周延伸多远",
   "settings.smooth_desc": "影片与屏幕帧率不同时，镜头平移不再卡顿",
   "settings.even_volume_desc": "压低爆炸声，对白音量不变；仅限影片",
+  "settings.open_in_new_window": "在新窗口中打开文件",
   "settings.chapters_desc": "时间轴上的分段、··· 中的列表，以及用 pgup / pgdn 跳转",
   "settings.size_desc": "按钮、菜单和文字的大小",
   "settings.controls_bg_desc": "控件放在深色底板上，或直接浮在画面上",

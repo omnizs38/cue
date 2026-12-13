@@ -771,7 +771,7 @@ std::string App::lan_now() {
 }
 
 void App::open_remote_scene() {
-  if (scene_.visible()) return;
+  if (separate_window_ || scene_.visible()) return;
   bool on = remote_start();
   if (store_.remote_on != on) { store_.remote_on = on; save_state(); }
   remote_default_folders();

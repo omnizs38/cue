@@ -12,6 +12,7 @@
 #include "../core/subtitle_geometry.h"
 #include "../core/file_io.h"
 #include "single_instance.h"
+#include "../core/launch_request.h"
 #include "video_enhance.h"
 #include "../core/video_enhance.h"
 #include "../core/log_where.h"
@@ -386,6 +387,10 @@ bool App::init(HINSTANCE inst, const std::vector<std::string>& args, int show) {
   // Loading the engine is part of opening the file, so it keeps normal priority.
   state_path_ = data_dir_ / "state.json";
   store_.load(state_path_);  // early: the window opens at its size, with the person's settings
+  saved_base_ = store_.json();
+  play_.in.new_window_available = true;
+  play_.in.open_in_new_window = store_.open_in_new_window;
+  play_.in.remote_available = home_.remote_available = !separate_window_;
   apply_language(false);     // the saved choice, or Windows' display languages (read once)
   play_.in.controls_free = store_.controls_free;
   play_.in.settings_examples = store_.settings_examples;
@@ -411,7 +416,7 @@ bool App::init(HINSTANCE inst, const std::vector<std::string>& args, int show) {
   if (store_.load_status != "ok") log("settings " + store_.load_status); else trace("settings ok");
   reduce_motion() = system_reduce_motion();
   set_high_contrast(system_high_contrast());
-  for (auto& a : args) if (!a.empty() && a.rfind("--", 0) != 0) pending_open_ = a;
+  for (const auto& a : args) if (launch_request::is_file_arg(a)) pending_open_ = a;
   pending_from_args_ = !pending_open_.empty();
   pending_from_start_ = pending_from_args_;  // (said with the first file's times)
   // the welcome comes on a plain first start; opened straight into a file, it waits for next time
@@ -651,7 +656,7 @@ bool App::init(HINSTANCE inst, const std::vector<std::string>& args, int show) {
   // (with a file on its way, the recent files' check and their pictures wait for the home)
   refresh_recents(pending_open_.empty());
   // the phone remote, when it was left on: shortly after the start, never in its way
-  if (store_.remote_on) {
+  if (!separate_window_ && store_.remote_on) {
     SetTimer(hwnd_, T_REMOTE_START, 1500, nullptr);
     for (auto& f : store_.remote_folders) if (f.on) remote_folder_name(f.path);  // (19l: the shell's names, asked now on a worker)
   }
@@ -708,7 +713,7 @@ void App::write_input_conf(const std::wstring& path) {
     desired += std::string(b[0]) + (digit ? " nonrepeatable script-binding main/" : " script-binding main/") + action + "\n";
   }
   if (file_contents_equal(std::filesystem::path(path),desired)) return;
-  if (!write_whole_file(std::filesystem::path(path), desired)) log("input.conf could not be written (a full disk?): the one there stays");
+  if (!write_whole_file(std::filesystem::path(path), desired, process_file_suffix() + L".tmp")) log("input.conf could not be written (a full disk?): the one there stays");
 }
 
 // Registers Cue's subtitle fonts for the current user only (no admin, no system change).
@@ -793,7 +798,7 @@ bool App::start_engine() {
   auto cloud_path = data_dir_ / "blur-cloud-1.0.hook";
   // (18f: whole or not at all; none there and none written, a full disk: the engine gets no shader
   // instead of an empty one, and the picture opens without the iris this time)
-  const bool cloud_ok = file_contents_equal(cloud_path, kBlurCloudShader) || write_whole_file(cloud_path, kBlurCloudShader);
+  const bool cloud_ok = file_contents_equal(cloud_path, kBlurCloudShader) || write_whole_file(cloud_path, kBlurCloudShader, process_file_suffix() + L".tmp");
   if (!cloud_ok) log("blur shader could not be written (a full disk?): the picture opens without it");
   o("vo", "gpu-next");
   if (cloud_ok) o("glsl-shaders", narrow(cloud_path.wstring()));
@@ -962,7 +967,7 @@ void App::on_engine_ready(bool ok) {
   device_ = engine_device_;  // read on the engine thread; ours from here on
   play_.in.picture_detail = device_.picture_detail();  // (1.5: the detail needs a graphics card)
   sub_syncer_.init(data_dir_.wstring(), hwnd_, WM_APP_SUB_SYNC, device_);  // (the subtitle's sync, 1.4.2)
-  sync_tidy();  // (its corrected copies' rotation: sub_sync_cache.h)
+  if (!separate_window_) sync_tidy();  // (its corrected copies' rotation: sub_sync_cache.h)
   refresh_display_rate();    // the interface's picture rate for this graphics
   play_.in.iris_engine = true;  // the opening iris is the video shader's from now on
   drain_mpv();  // whatever the engine said while it was starting
@@ -980,6 +985,7 @@ void App::on_engine_ready(bool ok) {
 
 void App::start_maintenance() {
   if (maintenance_started_) return;
+  if (separate_window_) { maintenance_started_ = true; return; }
 #if CUE_STORE_BUILD
   // The Store edition's package manifest declares the file types, and the bundled fonts reach
   // the engine through sub-fonts-dir: nothing to register, nothing written outside the data
@@ -1501,6 +1507,7 @@ void App::update_reply(const std::string& text, bool ok) {
 }
 
 void App::show_update_state() {
+  if (separate_window_) return;  // the main window handles updates
 #if CUE_STORE_BUILD
   // no update offer on the home, in More or in About: the Microsoft Store updates this edition
   home_.update_version.clear();
@@ -4906,11 +4913,17 @@ void App::save_position(bool finished) {
 void App::save_state() { SetTimer(hwnd_, T_PERSIST, 400, nullptr); }
 
 namespace {
-struct SaveJob { Store snapshot; std::filesystem::path path; };
+struct SaveJob {
+  Store snapshot;
+  std::filesystem::path path;
+  std::string base;
+  std::string* saved;
+};
 DWORD WINAPI save_worker(void* context) {
   auto* job = static_cast<SaveJob*>(context);
   bool ok = false;
-  try { ok = job->snapshot.save(job->path); } catch (...) { /* report through the thread result */ }
+  try { ok = job->snapshot.save_changes(job->path, job->base, *job->saved); }
+  catch (...) { /* report through the thread result */ }
   delete job;
   return ok ? 0 : 1;
 }
@@ -4919,7 +4932,7 @@ DWORD WINAPI save_worker(void* context) {
 void App::save_now(bool synchronous) {
   KillTimer(hwnd_, T_PERSIST);
   if (save_thread_) {
-    // Never overlap writers to state.json.tmp. Slow disks do not block controls.
+    // A window must finish its current save before starting another from that baseline.
     if (WaitForSingleObject(save_thread_, synchronous ? INFINITE : 0) == WAIT_TIMEOUT) {
       SetTimer(hwnd_, T_PERSIST, 100, nullptr);
       return;
@@ -4929,18 +4942,19 @@ void App::save_now(bool synchronous) {
     CloseHandle(save_thread_);
     save_thread_ = nullptr;
     if (result) log("could not save previous state");
+    else { saved_base_ = std::move(saving_base_); store_.save_blocked = false; }
   }
-  // (1.4.1) state.json was held when Cue started (an antivirus, a sync client): once it can be read
-  // again, this session's changes go over it and saving works again, instead of nothing being saved
-  if (store_.save_blocked && store_.unblock(state_path_)) log("settings: state.json readable again, this session's changes kept");
   if (!synchronous) {
-    auto* job = new SaveJob{store_, state_path_}; // worker owns an immutable snapshot
+    auto* job = new SaveJob{store_, state_path_, saved_base_, &saving_base_};
     save_thread_ = CreateThread(nullptr, 0, save_worker, job, 0, nullptr);
     if (save_thread_) return;
     delete job;
   }
   // Closing/logoff: the window is already hidden; persist the latest state last.
-  if (!store_.save(state_path_)) log("could not save state");
+  if (store_.save_changes(state_path_, saved_base_, saving_base_)) {
+    saved_base_ = std::move(saving_base_);
+    store_.save_blocked = false;
+  } else log("could not save state");
 }
 
 // ── what's new ──────────────────────────────────────────────────────
@@ -6346,6 +6360,10 @@ void App::run_actions() {
           if (!next_auto_) { next_advance_.clear(); KillTimer(hwnd_, T_NEXT); }
           next_count_ = -2;  // (the notice says it again, with or without its count)
         }
+        break;
+      case PA::OpenInNewWindow:
+        store_.open_in_new_window = play_.in.open_in_new_window = a.v > 0.5;
+        save_now(true);  // a launch immediately after the click must see the choice
         break;
       case PA::ChaptersOn: store_.chapters = play_.in.chapters_on = a.v > 0.5; save_state(); apply_chapters(); break;
       case PA::HomeCovers: set_home_covers(a.v > 0.5); play_.in.home_covers = store_.home_covers; ensure_anim(); break;
@@ -9039,10 +9057,12 @@ LRESULT CALLBACK App::wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     self = static_cast<App*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);
     SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)self);
     self->hwnd_ = h;
+    if (self->separate_window_ && !SetPropW(h, SingleInstance::kSeparateWindowProp, reinterpret_cast<HANDLE>(1))) return FALSE;
   } else {
     self = reinterpret_cast<App*>(GetWindowLongPtrW(h, GWLP_USERDATA));
   }
   if (!self) return DefWindowProcW(h, m, w, l);
+  if (m == WM_NCDESTROY && self->separate_window_) RemovePropW(h, SingleInstance::kSeparateWindowProp);
   // (out of memory in one message: that message is given up, Cue goes on; see core/oom_guard.h)
   return oom_guard::run(
       [&]() -> LRESULT {
@@ -9201,7 +9221,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
       if(!closing_app_&&(GetKeyState(VK_LBUTTON)&0x8000)) {play_.cancel_queue_gesture();ensure_anim();}
       break;
     case WM_COPYDATA: {
-      if (closing_app_) return FALSE;
+      if (separate_window_ || closing_app_) return FALSE;
       std::vector<std::string> files;
       if (!SingleInstance::decode(reinterpret_cast<const COPYDATASTRUCT*>(l), files)) return FALSE;
       // (1.5, QA) this Cue's lines still in memory go to cue.log first: the second start writes its
@@ -9784,7 +9804,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
       else if (w == T_MAINTENANCE) {
         // a state.json from before 1.4 held the phones' credentials in the clear: sealed once,
         // after the start has settled (also when the remote stays off)
-        if (store_.remote_needs_seal) { store_.seal_remote(); save_state(); }
+        if (!separate_window_ && store_.remote_needs_seal) { store_.seal_remote(); save_state(); }
         bool idle_home = mode_ == Mode::Home && pending_open_.empty() && mpv_ok_;
         bool settled_media = mode_ == Mode::Play && loaded_ && first_frame_ && !play_.iris_active() && now() - loaded_at_ >= 3;
         if (idle_home || settled_media || engine_failed_) {

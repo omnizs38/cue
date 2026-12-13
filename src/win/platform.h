@@ -13,6 +13,16 @@ std::wstring widen(const std::string& s);
 std::string narrow(const std::wstring& s);
 std::wstring exe_dir();
 std::wstring data_dir();  // %APPDATA%\tinypeep\Cue (the old tinyoffice\Cue until it is moved)
+// A suffix for files produced by helpers of one Cue process, including when several run at once.
+inline std::wstring process_file_suffix() {
+  static const std::wstring suffix = [] {
+    FILETIME created{}, exit{}, kernel{}, user{};
+    GetProcessTimes(GetCurrentProcess(), &created, &exit, &kernel, &user);
+    return L"-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+           std::to_wstring((uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime);
+  }();
+  return suffix;
+}
 bool migrate_data_dir();  // the running Cue moves the old folder once (false: not this time)
 // The names of the files (not folders) directly in `dir`, at most `max`, read in one pass with
 // the attributes Windows already returns (no per-file look-up: a Downloads folder of thousands

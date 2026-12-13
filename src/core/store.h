@@ -54,6 +54,7 @@ struct SettingsStore {
   // (1.5) the films' picture to start from ("imagem", "usar como padrão"): as the file is unless
   // the person made another one every film's start. Written only when it is not the file's own
   PictureSteps picture_default;
+  bool open_in_new_window = false;  // media opened from outside Cue gets its own window
   bool resume = true;        // continue where a file was left
   // (1.4.2) "mostrar na tela inicial": only whether the home shows the list. Cue keeps everything
   // in any case (where each file was left, its tracks, its subtitle timing, the pictures): hiding
@@ -155,14 +156,14 @@ struct SettingsStore {
   // "unreadable" (the file is there but could not be read: never overwrite it)
   std::string load_status;
   bool save_blocked = false;
-  std::string blocked_base;  // (1.4.1) the settings this session started from while the file was held
 
   bool load(const std::filesystem::path& path);
   bool save(const std::filesystem::path& path) const;
+  // Apply this window's changes since its last successful snapshot over the current file.
+  // On success, next_base receives this window's snapshot (not the merged disk state).
+  bool save_changes(const std::filesystem::path& path, const std::string& base, std::string& next_base) const;
+  static bool saved_open_in_new_window(const std::filesystem::path& path);
   std::string json() const;
-  // (1.4.1) a file held at start (save_blocked) and readable now: what this session changed goes
-  // over what the file says (the rest is the file's), and saving works again; false while it is held
-  bool unblock(const std::filesystem::path& path);
 
   RecentItem* find(const std::string& media_path);
   RecentItem& touch(const std::string& media_path, double dur, int64_t now);

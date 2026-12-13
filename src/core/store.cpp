@@ -234,6 +234,7 @@ bool SettingsStore::parse(const std::string& text) {
     picture_default = PictureSteps{pic["bright"].integer<int>(0), pic["contrast"].integer<int>(0), pic["color"].integer<int>(0),
                                    pic["sharp"].integer<int>(0)}.clamped();
   }
+  open_in_new_window = pf["open_in_new_window"].boolean(false);
   resume = pf["resume"].boolean(true);
   onboarded = pf["onboarded"].boolean(false);
   news_seen = pf["news_seen"].str();
@@ -319,11 +320,72 @@ bool SettingsStore::parse(const std::string& text) {
   return true;
 }
 
+namespace {
+// The named file is left in place; Windows drops the exclusive handle even on a crash.
+// Load participates because recovery may rename state.json. Saves hold it from read to replace.
+class StateLock {
+ public:
+  explicit StateLock(std::filesystem::path path) {
+#ifdef _WIN32
+    path += L".lock";
+    for (int attempt = 0; attempt < 100; ++attempt) {
+      handle_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (handle_ != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
+      Sleep(25);
+    }
+#else
+    (void)path;  // the app's multi-window mode is Win32 only
+#endif
+  }
+  ~StateLock() {
+#ifdef _WIN32
+    if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+#endif
+  }
+  StateLock(const StateLock&) = delete;
+  StateLock& operator=(const StateLock&) = delete;
+  explicit operator bool() const {
+#ifdef _WIN32
+    return handle_ != INVALID_HANDLE_VALUE;
+#else
+    return true;
+#endif
+  }
+ private:
+#ifdef _WIN32
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+#endif
+};
+
+const JVal& state_prefs(const JVal& state) {
+  return state["schema"].integer(1) >= 2 ? state["prefs"] : state;
+}
+}
+
+bool SettingsStore::saved_open_in_new_window(const std::filesystem::path& path) {
+  std::string text;
+  JVal state;
+  if (read_state_file(path, text) && json_parse(text, state) && state.t == JVal::Obj)
+    return state_prefs(state)["open_in_new_window"].boolean(false);
+  auto backup = path; backup += ".bak";
+  return read_state_file(backup, text) && json_parse(text, state) && state.t == JVal::Obj &&
+         state_prefs(state)["open_in_new_window"].boolean(false);
+}
+
 bool SettingsStore::load(const std::filesystem::path& path) {
   save_blocked = false;
   std::string text;
   std::filesystem::path bak = path;
   bak += ".bak";
+  const StateLock lock(path);
+  if (!lock) {
+    if (!(read_state_file(path, text) && parse(text)) && !(read_state_file(bak, text) && parse(text)))
+      *this = SettingsStore{};
+    load_status = "unreadable";
+    save_blocked = true;
+    return false;
+  }
   bool got = read_state_file(path, text);
   if (!got) {
     // A file too large to be one of ours is corrupt: recover from the backup as before. One that
@@ -347,19 +409,18 @@ bool SettingsStore::load(const std::filesystem::path& path) {
       if (!(read_state_file(bak, text) && parse(text))) *this = SettingsStore{};
       load_status = "unreadable";
       save_blocked = true;
-      blocked_base = json();  // (1.4.1) what this session starts from: unblock() keeps only what it changes
       return false;
     }
   }
-  if (!got) {
+  std::error_code ec;
+  if (!got && !std::filesystem::exists(path, ec)) {
     // no file yet (first run), or only the backup survived an interrupted write
     if (read_state_file(bak, text) && parse(text)) { load_status = "recovered"; return true; }
     load_status = "missing";
     return false;
   }
-  if (parse(text)) return true;
-  // corrupt: set it aside (never delete what the person had), then try the backup
-  std::error_code ec;
+  if (got && parse(text)) return true;
+  // Corrupt or oversized: set it aside (never delete what the person had), then try the backup.
   std::filesystem::path bad = path;
   bad += ".corrupt";
   // (a second corruption must not land on the file the first one kept: find a free name)
@@ -384,6 +445,7 @@ std::string SettingsStore::json() const {
                 "    \"volume\": %.0f, \"muted\": %s, \"ui_scale\": %d, \"ambient\": %s, \"resume\": %s,\n",
                 volume, muted ? "true" : "false", ui_scale, ambient ? "true" : "false", resume ? "true" : "false");
   o += b;
+  o += std::string("    \"open_in_new_window\": ") + (open_in_new_window ? "true" : "false") + ",\n";
   std::snprintf(b, sizeof b, "    \"ambient_strength\": %.2f,\n", ambient_strength);
   o += b;
   if (!picture_default.plain()) {  // (written only when it is not the file's own picture)
@@ -508,7 +570,7 @@ std::string SettingsStore::json() const {
   return o;
 }
 
-// ── (1.4.1) a state.json held at start, readable again ─────────────
+// ── Merge changes from a window over the latest readable state ────
 namespace {
 bool same_json(const JVal& x, const JVal& y) {
   if (x.t != y.t) return false;
@@ -549,60 +611,101 @@ void dump_json(const JVal& v, std::string& o) {
     }
   }
 }
-const JVal& member(const JVal& v, const std::string& k) { static const JVal none; auto it = v.o.find(k); return it == v.o.end() ? none : it->second; }
-// What this session changed since `base` (what it started from) over `file` (the real file, as it
-// is now): a value the session left as it found it takes the file's; a list of files ("media") goes
-// by path, newest first.
+// What this window changed since its last save, over the file as it is now.
 JVal merge_json(const JVal& base, const JVal& mine, const JVal& file) {
   if (same_json(mine, base)) return file;
   if (mine.t == JVal::Obj && base.t == JVal::Obj && file.t == JVal::Obj) {
     JVal out = file;
-    for (auto& [k, v] : mine.o) out.o[k] = merge_json(member(base, k), v, member(file, k));
-    for (auto& [k, v] : base.o) if (!mine.o.count(k)) out.o.erase(k);  // (the session took it out)
+    for (auto& [k, v] : mine.o) out.o[k] = merge_json(base[k], v, file[k]);
+    for (auto& [k, v] : base.o) if (!mine.o.count(k)) out.o.erase(k);
     return out;
-  }
-  const auto by_path = [](const JVal& list) {
-    std::map<std::string, const JVal*> m;
-    for (auto& e : list.a) if (e.t == JVal::Obj) m[member(e, "path").str()] = &e;
-    return m;
-  };
-  if (mine.t == JVal::Arr && file.t == JVal::Arr && !mine.a.empty() && mine.a.front().t == JVal::Obj && member(mine.a.front(), "path").t == JVal::Str) {
-    const auto b = by_path(base), f = by_path(file), m = by_path(mine);
-    std::vector<JVal> out;
-    for (auto& e : mine.a) {
-      const std::string p = member(e, "path").str();
-      auto bi = b.find(p), fi = f.find(p);
-      if (bi != b.end() && same_json(*bi->second, e)) { if (fi != f.end()) out.push_back(*fi->second); }  // untouched here: the file's
-      else out.push_back(e);  // played or changed in this session
-    }
-    for (auto& e : file.a)  // what the file has that this session never knew of
-      if (e.t == JVal::Obj && !m.count(member(e, "path").str()) && !b.count(member(e, "path").str())) out.push_back(e);
-    std::stable_sort(out.begin(), out.end(), [](const JVal& x, const JVal& y) { return member(x, "last").num(0) > member(y, "last").num(0); });
-    JVal r; r.t = JVal::Arr; r.a = std::move(out);
-    return r;
   }
   return mine;
 }
+
+JVal merge_window_state(JVal base, JVal mine, JVal file) {
+  // Use the existing settings merge, but handle media separately: the same path may be opened
+  // in both windows, and the list must not resurrect unchanged entries another window removed.
+  JVal before = std::move(base.o.at("media")), changes = std::move(mine.o.at("media")), current = std::move(file.o.at("media"));
+  base.o.erase("media"); mine.o.erase("media"); file.o.erase("media");
+  JVal out = merge_json(base, mine, file);
+  if (same_json(changes, before)) out.o["media"] = std::move(current);
+  else if (same_json(current, before) || changes.a.empty()) out.o["media"] = std::move(changes);
+  else {
+    auto index = [](const JVal& list) {
+      std::map<std::string, const JVal*> by_path;
+      for (const auto& e : list.a) by_path[normalize_path(e["path"].str())] = &e;
+      return by_path;
+    };
+    const auto old = index(before), disk = index(current), local = index(changes);
+    JVal media; media.t = JVal::Arr;
+    for (const JVal& e : changes.a) {
+      const std::string key = normalize_path(e["path"].str());
+      const auto bi = old.find(key), fi = disk.find(key);
+      if (bi == old.end()) media.a.push_back(e);
+      else if (fi != disk.end()) media.a.push_back(merge_json(*bi->second, e, *fi->second));
+      // A stale playhead does not undo Clear History; opening the file again does.
+      else if (!same_json(e["last"], (*bi->second)["last"])) media.a.push_back(e);
+    }
+    for (const JVal& e : current.a) {
+      const std::string key = normalize_path(e["path"].str());
+      if (!old.count(key) && !local.count(key)) media.a.push_back(e);
+    }
+    std::stable_sort(media.a.begin(), media.a.end(), [](const JVal& x, const JVal& y) {
+      return x["last"].integer<int64_t>(0) > y["last"].integer<int64_t>(0);
+    });
+    out.o["media"] = std::move(media);  // parse caps the merged list at kMaxRecents
+  }
+  return out;
+}
+
+bool write_state(const std::filesystem::path& path, const std::string& contents);
 }  // namespace
 
-bool SettingsStore::unblock(const std::filesystem::path& path) {
-  if (!save_blocked) return true;
+bool SettingsStore::save_changes(const std::filesystem::path& path, const std::string& base,
+                                 std::string& next_base) const {
+  const StateLock lock(path);
+  if (!lock) return false;
   std::string text;
-  JVal file, base, mine;
-  if (!read_state_file(path, text) || !json_parse(text, file) || file.t != JVal::Obj) return false;  // still held (or not ours: left alone)
-  if (!json_parse(blocked_base, base) || !json_parse(json(), mine)) return false;
-  std::string merged;
-  dump_json(merge_json(base, mine, file), merged);
-  SettingsStore next;
-  if (!next.parse(merged)) return false;
-  next.load_status = "unblocked";
-  *this = std::move(next);
+  std::string snapshot = json();
+  const bool got = read_state_file(path, text);
+  if (!got) {
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) || ec || save_blocked) return false;
+    // Recovery may have put the corrupt main file aside. Start with the recovered backup.
+    auto backup = path; backup += ".bak";
+    read_state_file(backup, text);
+  }
+  if (text != base) {
+    // Normalize missing keys and older schemas before comparing against the window's baseline.
+    Store disk;
+    if (!disk.parse(text)) {
+      if (got) return false;  // changed outside Cue and now invalid; leave it alone
+      disk = Store{};
+    }
+    const std::string disk_json = disk.json();
+    if (disk_json != base) {
+      JVal b, m, f;
+      if (!json_parse(base, b) || !json_parse(snapshot, m) || !json_parse(disk_json, f)) return false;
+      std::string merged;
+      dump_json(merge_window_state(std::move(b), std::move(m), std::move(f)), merged);
+      Store next;
+      if (!next.parse(merged) || !write_state(path, next.json())) return false;
+      next_base = std::move(snapshot);
+      return true;
+    }
+  }
+  if (!write_state(path, snapshot)) return false;
+  next_base = std::move(snapshot);
   return true;
 }
 
 bool SettingsStore::save(const std::filesystem::path& path) const {
-  if (save_blocked) return false;
-  const std::string o = json();
+  return !save_blocked && write_state(path, json());
+}
+
+namespace {
+bool write_state(const std::filesystem::path& path, const std::string& o) {
   std::filesystem::path tmp = path, bak = path;
   tmp += ".tmp";
   bak += ".bak";
@@ -676,6 +779,7 @@ bool SettingsStore::save(const std::filesystem::path& path) const {
   return abandon_tmp();
 #endif
 }
+}  // namespace
 
 RecentItem* SettingsStore::find(const std::string& p) {
   std::string n = normalize_path(p);

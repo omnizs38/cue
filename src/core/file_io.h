@@ -24,9 +24,10 @@ inline bool file_contents_equal(const std::filesystem::path& path, std::string_v
 // truncated it first and left it empty, and the engine got an empty shader or no key bindings
 // until a start with room). Written beside it and swapped in; on failure the old file stays as it
 // was and false comes back.
-inline bool write_whole_file(const std::filesystem::path& path, std::string_view contents) {
+inline bool write_whole_file(const std::filesystem::path& path, std::string_view contents,
+                             const std::filesystem::path& tmp_suffix = ".tmp") {
   std::filesystem::path tmp = path;
-  tmp += ".tmp";
+  tmp += tmp_suffix;
   {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
     if (!f) return false;

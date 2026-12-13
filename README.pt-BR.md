@@ -45,7 +45,7 @@
 - **Novo na 1.5:** ajustes de imagem. Brilho, contraste, intensidade e nitidez, para um filme ou como padrão.
 - Iluminação ambiente que acompanha as cores da cena.
 - Reprodução de áudio com uma visualização de espectro pixelada que acompanha a música.
-- Janela única, posições salvas e prévias sob demanda na timeline.
+- Janela única por padrão (com opção de abrir arquivos do Explorador em novas janelas), posições salvas e prévias sob demanda na timeline.
 - A seguir: fila temporária de arquivos e pastas, a um clique na barra de controles e também no controle remoto. **Novo na 1.5:** o próximo episódio começa sozinho, e a fila mostra a temporada da pasta inteira, em ordem.
 - Oito idiomas, com seleção automática pelo Windows ou escolha manual.
 - Controle remoto no celular com uma rodinha de clique das antigas: pareia com QR code, sem instalar app. Modos de tempo, volume e a seguir.
