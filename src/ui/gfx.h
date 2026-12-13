@@ -88,6 +88,7 @@ struct Canvas {
   // Draws a pixel bitmap; each cell is `cell` physical px. `bits` may be a raw '#' grid.
   void bitmap(const BitmapDef* b, int x, int y, double cell, Rgb c, double a = 1.0, bool flip_x = false);
   void cells(const char* grid, int gw, int gh, int x, int y, double cell, Rgb c, double a = 1.0);
+  void soft_cells(const char* grid, int gw, int gh, int x, int y, double cell, Rgb c, double a = 1.0);
   void mask(const MaskDef* m, int x, int y, Rgb c, double a = 1.0);
   // Copies `src` over this canvas at (x, y) with src-over.
   void blit(const Canvas& src, int x, int y, double a = 1.0);
@@ -95,6 +96,10 @@ struct Canvas {
   // this canvas becomes src with its alpha scaled by a, in one pass (a copy, then scale_alpha,
   // went over a fading 4K list twice a frame); the same rounding as scale_alpha
   void assign_scaled(const Canvas& src, double a);
+  // (1.5) this canvas becomes itself mixed with o (the same size), k of the way to o, each
+  // premultiplied channel alike: a crossfade between two pictures of one layer (o's transparent
+  // pixels take this one's away by k, its opaque ones stand in for this one's)
+  void mix_with(const Canvas& o, double k);
 };
 
 // Source-over of one premultiplied BGRA pixel, as the canvas draws it (the fast path when the
@@ -120,6 +125,9 @@ void draw_panel(Canvas& c, int x, int y, int aw, int ah, double s, const std::ve
 
 // Omni Mono. Line box is 12 art rows; cap height 7.
 int text_w(std::string_view utf8, double s);
+// (1.5, QA) a whole art pixel to snap to: never 0, so a scale under 1 (a window smaller than any of
+// Cue's, as the fuzzer makes them) never divides by zero
+inline int div_px(double s) { return s >= 1 ? (int)s : 1; }
 int text(Canvas& c, std::string_view utf8, int x, int y, double s, Rgb col, double a = 1.0);
 // Cuts long names in the middle and keeps the extension: "Pôr do sol em Rio Pr…se).mp4"
 std::string fit_middle(std::string_view name, int max_w, double s);

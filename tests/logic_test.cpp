@@ -90,6 +90,35 @@ int main() {
     std::vector<Track> titled = {{1, "audio", "und", "Desktop", "aac"}, {2, "audio", "und", "Mic", "aac"}};
     CHECK(track_label(titled[0], titled) == "Desktop" && track_label(titled[1], titled) == "Mic");
   }
+  // (1.5, 8/12) a subtitle's title that names its language says it once: "English · SDH", never
+  // "English · English (SDH)"; what is left beyond it stays ("Português (Brazil)"), a title that
+  // does not start with its language stays as it is
+  {
+    auto sub = [](const char* lang, const char* title, bool hi = false) {
+      Track t{1, "sub", lang, title, "subrip"}; t.hearing_impaired = hi; std::vector<Track> v{t}; return track_label(t, v);
+    };
+    CHECK(sub("eng", "English (SDH)") == "English · SDH" && sub("eng", "English - SDH") == "English · SDH");
+    CHECK(sub("eng", "English (SDH)", true) == "English · SDH" && sub("eng", "SDH", true) == "English · SDH");
+    CHECK(sub("eng", "English [Forced]") == "English · forçada" && sub("eng", "English") == "English");
+    // (1.5, 9/12) a region said in the title is the track's region, and it is named (once, in words)
+    // only where it tells two tracks apart, or for the person's language from another country
+    CHECK(sub("por", "Portuguese (Brazil)") == "Português" && sub("pob", "Portugues (Brasil)") == "Português");
+    CHECK(sub("por", "Brazilian Portuguese") == "Português" && sub("spa", "Spanish (Latin America)") == "Español");
+    CHECK(sub("por", "European Portuguese") == "Português (Portugal)");
+    {
+      std::vector<Track> two = {{1, "sub", "spa", "Spanish (Latin America)", "subrip"}, {2, "sub", "spa", "Castilian", "subrip"}};
+      CHECK(track_label(two[0], two) == "Español (Latinoamérica)" && track_label(two[1], two) == "Español (España)");
+    }
+    // (Biel's "Français (CA) (Canada)": the region once; named only where it tells tracks apart)
+    CHECK(sub("fr-CA", "Français (CA)") == "Français" && sub("fre", "Français (CA)") == "Français");
+    {
+      std::vector<Track> fr = {{1, "sub", "fr-CA", "Français (CA)", "subrip"}, {2, "sub", "fr-FR", "Français", "subrip"}};
+      CHECK(track_label(fr[0], fr) == "Français (Canada)" && track_label(fr[1], fr) == "Français (France)");
+      std::vector<Track> one = {{1, "sub", "fre", "Français (CA)", "subrip"}, {2, "sub", "fre", "Français", "subrip"}};
+      CHECK(track_label(one[0], one) == "Français (Canada)" && track_label(one[1], one) == "Français");
+    }
+    CHECK(sub("eng", "Director's Commentary") == "English · Director's Commentary" && sub("eng", "Englishman's notes") == "English · Englishman's notes");
+  }
   CHECK(fmt_time(5052) == "1:24:12" && fmt_time(522) == "08:42" && fmt_delay(0.3) == "+0,3 s");
   // subtitle: drag it straight from the video, no panel needed; a click on it belongs to it
   {

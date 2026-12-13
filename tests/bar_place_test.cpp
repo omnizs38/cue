@@ -137,10 +137,17 @@ int main() {
       assert(m >= s && m <= std::max(s, base) && std::fmod(m * 2, 1.0) == 0);
       if (m > s) assert(204 * m <= w * 0.8 + 1e-9 && 38 * m <= h / 4.0 + 1e-9);
     }
-    // the case that looked too big: a 1710 x 1420 window at 150% keeps the standard 2.5
-    assert(music_compact_scale(ui_scale(144, 1710, 1420, kDefaultUiSize), 1710, 1420, kDefaultUiSize, 2.5) == 2.5);
+    // the case that looked too big: a 1710 x 1420 window at 150% keeps the standard size (2.5 until
+    // 1.5; whole from 2 up since, Biel 8/12: 2)
+    const double b150 = ui_base_scale(144, kDefaultUiSize);
+    assert(b150 == 2);
+    // (the window's own scale is 3 there now, the bar nearer 8% of its height: never more)
+    const double s1710 = ui_scale(144, 1710, 1420, kDefaultUiSize);
+    assert(music_compact_scale(s1710, 1710, 1420, kDefaultUiSize, b150) == s1710);
     // and a small landscape window at 150% gets the standard size back
-    assert(music_compact_scale(2.0, 700, 450, kDefaultUiSize, 2.5) == 2.5);
+    assert(music_compact_scale(1.5, 700, 450, kDefaultUiSize, b150) == b150);
+    // (the large sizes keep their half steps)
+    assert(music_compact_scale(2.0, 700, 450, 0, 2.5) == 2.5);
   }
   // 5. close framings of a song reach the window's left edge (no dark band) in wide, short windows
   {
@@ -206,10 +213,10 @@ int main() {
     for (int id : {PlayView::B_PREV, PlayView::B_PLAY, PlayView::B_NEXT, PlayView::B_VOL, PlayView::B_MORE}) assert(p.in_bar(id));
     assert(p.pinned());                                                       // part of the composition: it stays
   }
-  // 9. a song's mini player is a card: the cover a square on the left, the words at the top of
-  //    the column beside it, the bar at the column's foot level with the cover's bottom (the
-  //    timeline first, then volume · previous · play · next · "..."), no bar background, the times
-  //    shown, the card's controls always there
+  // 9. a song's mini player is a card: the cover a square on the left, and beside it one block
+  //    centred on the cover's height (1.5, 9/12, Biel's B): the words, the timeline, then one row
+  //    with volume · previous · play · next · "..."; no bar background, the card's controls always
+  //    there
   for (auto [W, H, sc] : std::vector<std::tuple<int, int, double>>{{720, 380, 1.5}, {960, 506, 2.5}, {600, 316, 1.5}, {1280, 674, 3}}) {
     PlayView p;
     p.in.dur = 192; p.in.time = 100; p.in.audio_only = true; p.in.cover_scene = true; p.in.queue_active = true;
@@ -226,12 +233,13 @@ int main() {
     assert(p.music_card() && !p.music_stacked() && p.mini_ && p.music_compact_);
     Rect c = p.card_cover(), d = p.dock_rect(), cr = p.cover_screen_rect();
     assert(c.w == c.h && c.x > 0 && c.r() < W / 2 && std::abs(cr.x - c.x) <= 1 && std::abs(cr.w - c.w) <= 1);  // the engine's cover is the card's
-    assert(d.x >= c.r() && d.r() <= W && d.b() <= H && std::abs(d.b() - c.b()) <= 4 * sc);                     // beside it, level with its foot
-    // the playback over the timeline, the volume and "..." under it; the time ends where "..." ends
+    assert(d.x >= c.r() && d.r() <= W && d.y >= c.y && d.b() <= c.b() + 6 * sc);                              // beside it, within its height
+    // the playback over the timeline; the volume and "..." under it, on its two ends (1.4.2)
     {
       Rect play{}, vol{}, more{};
       for (auto& h : p.hots_) { if (h.id == PlayView::B_PLAY) play = h.r; if (h.id == PlayView::B_VOL) vol = h.r; if (h.id == PlayView::B_MORE) more = h.r; }
-      assert(play.b() <= p.tl_.y && p.tl_.y < vol.y && std::abs(vol.y - more.y) <= 1);
+      assert(play.b() <= p.tl_.y && p.tl_.y < vol.y && std::abs(vol.cy() - more.cy()) <= 1);
+      assert(vol.r() <= play.x && play.r() <= more.x);
     }
     for (int id : {PlayView::B_PREV, PlayView::B_PLAY, PlayView::B_NEXT, PlayView::B_VOL, PlayView::B_MORE}) assert(p.in_bar(id));
     assert(!p.in_bar(PlayView::B_EXPAND) && p.pinned());

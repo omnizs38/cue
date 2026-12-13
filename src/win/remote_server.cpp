@@ -29,6 +29,7 @@
 #include "../core/json.h"
 #include "cover_image.h"
 #include "remote_gate.h"
+#include "../core/remote_cache.h"
 
 namespace {
 #include "remote_page.inc"
@@ -179,25 +180,7 @@ constexpr int kCoverPx = 72;  // shown at 2x: big, honest pixels, like the eyes 
 
 // Gate lives in remote_gate.h so its concurrency contract is testable on its own.
 
-struct ThumbCache {
-  std::mutex mu;
-  std::map<std::string, std::string> items;  // lower-case path -> BMP ("" = none)
-  std::deque<std::string> order;
-  bool get(const std::string& k, std::string& out) {
-    std::lock_guard<std::mutex> l(mu);
-    auto it = items.find(k);
-    if (it == items.end()) return false;
-    out = it->second;
-    return true;
-  }
-  void clear() { std::lock_guard<std::mutex> l(mu); items.clear(); order.clear(); }
-  void put(const std::string& k, std::string v) {
-    std::lock_guard<std::mutex> l(mu);
-    if (!items.count(k)) order.push_back(k);
-    items[k] = std::move(v);
-    while (order.size() > 400) { items.erase(order.front()); order.pop_front(); }
-  }
-};
+// ThumbCache and SeriesCache live in core/remote_cache.h (pull request #29, omnizs38).
 
 // ── folder listings ─────────────────────────────────────────────────
 using Roots = std::vector<RemoteServer::Root>;
@@ -224,7 +207,7 @@ std::vector<std::string> names_in(const std::string& dir, size_t cap) {
   return out;
 }
 
-int list_json(const std::string& path, const Roots& roots, const ProgressMap& progress, std::string& body) {
+int list_json(const std::string& path, const Roots& roots, const ProgressMap& progress, SeriesCache& series, std::string& body) {
   std::vector<remote::Entry> entries;
   if (path.empty()) {
     for (auto& r : roots) entries.push_back({r.name, r.path, true, false, false, 0, 0, false});
@@ -250,7 +233,11 @@ int list_json(const std::string& path, const Roots& roots, const ProgressMap& pr
     e.path = base + name;
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
       e.dir = true;
-      if (dirs.size() < 12) e.series = remote::looks_like_series(names_in(e.path, 300));
+      // (1.5, pull request #29) each folder is read once a session, not on every listing
+      if (dirs.size() < 12 && !series.get(lower_path(e.path), e.series)) {
+        e.series = remote::looks_like_series(names_in(e.path, 300));
+        series.put(lower_path(e.path), e.series);
+      }
       dirs.push_back(e);
     } else if (remote::is_playable_name(name)) {
       e.audio = remote::is_audio_name(name);
@@ -340,6 +327,7 @@ struct RemoteServer::Impl {
   std::vector<Event> events;
   bool posted = false;
   std::shared_ptr<ThumbCache> thumbs = std::make_shared<ThumbCache>();
+  std::shared_ptr<SeriesCache> series = std::make_shared<SeriesCache>();
   std::shared_ptr<Gate> gate = std::make_shared<Gate>();
   std::string pc;           // the computer's name, for the phone's "connected" moment
   std::string peek;         // the latest timeline preview asked by a phone (BMP)
@@ -544,6 +532,7 @@ void RemoteServer::Impl::handle_http(size_t idx, const remote::Request& r) {
     bool queue_song = r.path == "/queue-thumb" && remote::is_audio_name(path);
     auto workers_ref = workers;
     auto thumbs_ref = thumbs;
+    auto series_ref = series;
     auto gate_ref = gate;
     auto generation_ref = generation;
     uint64_t epoch = *generation_ref;
@@ -552,7 +541,7 @@ void RemoteServer::Impl::handle_http(size_t idx, const remote::Request& r) {
     WSADATA wd{};
     if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) { closesocket(s); return; }
     ++*workers_ref;
-    try { start_detached([s, path, list, cover, queue_song, roots_copy, progress_copy, workers_ref, thumbs_ref, gate_ref, generation_ref, epoch] {
+    try { start_detached([s, path, list, cover, queue_song, roots_copy, progress_copy, workers_ref, thumbs_ref, series_ref, gate_ref, generation_ref, epoch] {
       struct Cleanup {
         SOCKET socket;
         std::shared_ptr<std::atomic<int>> workers;
@@ -563,7 +552,7 @@ void RemoteServer::Impl::handle_http(size_t idx, const remote::Request& r) {
       std::string resp;
       if (list) {
         std::string body;
-        int st = list_json(path, roots_copy, progress_copy, body);
+        int st = list_json(path, roots_copy, progress_copy, *series_ref, body);
         resp = remote::http_response(st, st == 200 ? "application/json; charset=utf-8" : "text/plain", st == 200 ? body : "");
       } else if (cover) {
         std::string img, k = lower_path(path) + "#cover";
@@ -792,6 +781,11 @@ void RemoteServer::Impl::loop() {
           c.accepted = c.last_rx = clock_s();
           clients.push_back(std::move(c));
         }
+      } else if (const int e = WSAGetLastError(); e != WSAEWOULDBLOCK && e != WSAECONNRESET && e != WSAEINTR) {
+        // (1.5, stability) an accept that keeps failing (no sockets or memory left, the network
+        // gone under it) leaves the listening socket "readable": without a pause the loop would
+        // ask again at once, forever, one core at 100%
+        Sleep(100);
       }
     }
     for (size_t i = 0; i < clients.size(); ++i) {
@@ -962,6 +956,7 @@ void RemoteServer::stop(bool tell_phones) {
   d_->sessions.clear();
   d_->peek.clear();
   d_->thumbs->clear();
+  d_->series->clear();
   d_->events.clear();
   d_->posted = false;
 }

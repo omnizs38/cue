@@ -2,6 +2,7 @@
 // at, a result redone only when that changes, a broken helper tried again later and later, the
 // safety catch after three films, the copies' rotation (watched to the end, two weeks, the folder's
 // limit), the helper watched by its progress, and these entries kept in state.json.
+#include <cctype>
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
@@ -219,6 +220,71 @@ int main() {
     const size_t same_end = src.find("    return;\n  }", same);
     const size_t again = src.find("sync_schedule();", same);
     assert(same_end != std::string::npos && again < same_end && src.find("text_now && !sync_text_", same) < same_end);
+  }
+  {  // (1.5, 8/12) a copy's name is never one used before; one named the old way is not trusted
+    const std::string a = copy_stem(133700000000000000ull, 4242, 2), b = copy_stem(133700000000000001ull, 4242, 2),
+                      c = copy_stem(133700000000000000ull, 4243, 2), d = copy_stem(133700000000000000ull, 4242, 3);
+    assert(a.size() == 30 && a.rfind("sub-sync-copy-", 0) == 0);
+    for (size_t i = 14; i < a.size(); ++i) assert(std::isxdigit((unsigned char)a[i]) && !std::isupper((unsigned char)a[i]));
+    assert(a != b && a != c && a != d && b != c && b != d && c != d);
+    assert(a == copy_stem(133700000000000000ull, 4242, 2));
+    // the old way: a session's number (from 1 at each start): Undertone opened with Camp Miasma's lines
+    for (const char* s : {"C:\\Users\\x\\AppData\\Roaming\\tinypeep\\Cue\\sub-sync-copy-2.srt", "C:\\cue\\sub-sync-copy-12.ass",
+                          "sub-sync-copy-1", "C:\\cue\\sub-sync-copy-0123456789ABCDEF.srt", "C:\\cue\\sub-sync-copy-0123456789abcde.srt",
+                          "C:\\cue\\sub-sync-copy-0123456789abcdefg.srt", "C:\\cue\\film.pt-BR.srt", ""})
+      assert(!copy_trusted(s));
+    assert(copy_trusted("C:\\Users\\x\\AppData\\Roaming\\tinypeep\\Cue\\" + a + ".srt") && copy_trusted("/tmp/" + a + ".ass") && copy_trusted(a));
+    // and the app: the helper names its copy so, the old way is gone, an untrusted copy is heard again
+    std::ifstream w("src/win/sub_sync.cpp", std::ios::binary), s2("src/win/app_sync.cpp", std::ios::binary);
+    std::stringstream ws, as; ws << w.rdbuf(); as << s2.rdbuf();
+    assert(ws.str().find("subsync::copy_stem(moment, GetCurrentProcessId(), job.id)") != std::string::npos &&
+           ws.str().find("L\"\\\\sub-sync-copy-\" + std::to_wstring(job.id)") == std::string::npos);
+    const size_t guard = as.str().find("!subsync::copy_trusted(e->copy)"), use = as.str().find("mpv_.cmd({\"sub-add\", e->copy, \"select\"})");
+    assert(guard != std::string::npos && use != std::string::npos && guard < use);
+  }
+  // ── (1.5, 8/12) what a helper ended in the middle leaves: deleted at start, never while one works ──
+  {
+    // the names: the helper's samples and its half-written answer, nothing else (not its answer,
+    // which the app reads and deletes itself; never a corrected copy; no folder, no other file)
+    const std::vector<std::string> left = scratch_leftovers();
+    assert(left.size() == 3);
+    assert(left[0] == "sub-sync.tmp.a.pcm" && left[1] == "sub-sync.tmp.b.pcm" && left[2] == "sub-sync.tmp.part");
+    for (const std::string& n : left) {
+      assert(n.rfind(std::string(kScratch) + ".", 0) == 0 && n != kScratch);
+      assert(n.rfind("sub-sync-copy-", 0) != 0 && !copy_trusted(n));
+      assert(n.find_first_of("\\/:") == std::string::npos);
+    }
+    // a corrected copy's rotation never takes them, nor they a copy
+    std::vector<FoundCopy> found = {{"C:\\d\\sub-sync-copy-0123456789abcdef.srt", 10, 1}};
+    assert(copies_to_delete(found, {"C:\\d\\sub-sync-copy-0123456789abcdef.srt"}).empty());
+
+    std::ifstream w("src/win/sub_sync.cpp", std::ios::binary), h("src/win/sub_sync_scratch.h", std::ios::binary);
+    std::stringstream ws, hs; ws << w.rdbuf(); hs << h.rdbuf();
+    const std::string c = ws.str(), lock = hs.str();
+    // the helper's files are the same names: its samples from kScratchSamples, the app's answer from kScratch
+    assert(c.find("scratch_ + widen(subsync::kScratchSamples[i ? 1 : 0])") != std::string::npos);
+    assert(c.find("L\".a.pcm\"") == std::string::npos && c.find("L\".b.pcm\"") == std::string::npos);
+    assert(c.find("folder_ + L\"\\\\\" + widen(subsync::kScratch)") != std::string::npos);
+    // the helper holds the lock before its first scratch file and to its end (declared before the
+    // engine: let go after the engine deleted its samples and after the answer is written)
+    const size_t held = c.find("subsync_scratch::Lock scratch;"), took = c.find("!scratch.take(subsync_scratch::kHelperWait)) return 4;");
+    const size_t engine = c.find("EngineSound engine(film, out_w);"), answer = c.find("if (!write_file(out_w, text)) return 5;");
+    assert(held != std::string::npos && took != std::string::npos && engine != std::string::npos && answer != std::string::npos);
+    assert(held < took && took < engine && engine < answer);
+    assert(c.find("EngineSound engine(") == engine);  // (no engine before it)
+    // the tidy at start: on its own thread at the lowest priority, after the copies, through the lock
+    const size_t tidy = c.find("void SubSyncer::tidy("), bg = c.find("THREAD_MODE_BACKGROUND_BEGIN", tidy);
+    const size_t copies = c.find("copies_to_delete(found, keep)", tidy), clear = c.find("subsync_scratch::clear_leftovers(folder);", tidy);
+    assert(tidy != std::string::npos && bg < copies && copies < clear && clear < c.find("void SubSyncer::run()"));
+    assert(c.find("clear_leftovers") == c.rfind("clear_leftovers"));  // (nowhere else: once, at start)
+    // the lock: never waits in the tidy (a helper at work keeps its files), deletes only those names
+    const size_t fn = lock.find("inline int clear_leftovers(");
+    assert(fn != std::string::npos && lock.find("if (!lock.take(0)) return 0;", fn) != std::string::npos);
+    assert(lock.find("subsync::scratch_leftovers()", fn) != std::string::npos);
+    assert(lock.find("DeleteFileW", fn) != std::string::npos && lock.find("DeleteFileW") > fn);
+    assert(lock.find("RemoveDirectory") == std::string::npos && lock.find("remove_all") == std::string::npos);
+    assert(lock.find("WAIT_ABANDONED") != std::string::npos && lock.find("L\"Local\\\\") != std::string::npos);
+    assert(subsync::kStall * 1000 > 60 * 1000 && lock.find("kHelperWait = 60 * 1000") != std::string::npos);
   }
   std::puts("sub_sync_cache_test: ok");
   return 0;

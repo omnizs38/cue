@@ -293,6 +293,34 @@ inline constexpr const char* kBlurCloudShader = R"CUE(
 //!PARAM lit_p7b
 //!TYPE DYNAMIC float
 0.66
+//!PARAM sharp
+//!TYPE DYNAMIC float
+//!MINIMUM 0
+//!MAXIMUM 1
+0
+
+//!HOOK LUMA
+//!WHEN sharp 0 >
+//!BIND HOOKED
+//!DESC Cue picture detail: the film's edges, crisper
+// (1.5, 7/12: "imagem", nitidez; picture_adjust.h) On the film's luma at its own size, before the
+// engine scales it: one channel and the film's pixels, not the window's (a 1080p film costs the
+// same in a small window and full screen at 4K), and no colour fringes. What stands out from a
+// soft surround (a gaussian of about 1.2 px, 13 taps) is raised, and by no more than a small
+// limit: the edge comes forward without the bright outline that a plain sharpen draws around it.
+// Off (0) the pass is skipped and costs nothing.
+vec4 hook() {
+    vec4 c = HOOKED_texOff(vec2(0.0));
+    float d1 = HOOKED_texOff(vec2( 1.0, 0.0)).x + HOOKED_texOff(vec2(-1.0, 0.0)).x
+             + HOOKED_texOff(vec2( 0.0, 1.0)).x + HOOKED_texOff(vec2( 0.0,-1.0)).x;
+    float dg = HOOKED_texOff(vec2( 1.0, 1.0)).x + HOOKED_texOff(vec2(-1.0, 1.0)).x
+             + HOOKED_texOff(vec2( 1.0,-1.0)).x + HOOKED_texOff(vec2(-1.0,-1.0)).x;
+    float d2 = HOOKED_texOff(vec2( 2.0, 0.0)).x + HOOKED_texOff(vec2(-2.0, 0.0)).x
+             + HOOKED_texOff(vec2( 0.0, 2.0)).x + HOOKED_texOff(vec2( 0.0,-2.0)).x;
+    float soft = (c.x + 0.707 * d1 + 0.5 * dg + 0.249 * d2) / 6.824;
+    float v = c.x + clamp((c.x - soft) * sharp * 2.2, -0.07, 0.07);
+    return vec4(v, c.yzw);
+}
 
 //!HOOK OUTPUT
 //!WHEN cloud_alpha 0 >

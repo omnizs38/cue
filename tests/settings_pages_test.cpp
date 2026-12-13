@@ -10,6 +10,7 @@
 #include "../src/core/i18n.h"
 #include <cassert>
 #include <cstdio>
+#include <tuple>
 #include <vector>
 
 using PV = PlayView;
@@ -50,8 +51,9 @@ int main() {
             assert(p.panel_ == PV::Panel::Settings);
             if (where < 2) {
               // a player: its own choices, as before (a film's; a song's), no pages
-              const std::vector<int> film = {PV::R_AMBIENT, PV::R_AMBIENT_STR, PV::R_SMOOTH, PV::R_CHAPTERS_ON, PV::R_INTERFACE, PV::R_LANGUAGE, PV::R_ABOUT};
-              const std::vector<int> song = {PV::R_MUSIC_LOOK, PV::R_MUSIC_COLOR, PV::R_COVER_TILT, PV::R_CHAPTERS_ON, PV::R_INTERFACE, PV::R_LANGUAGE, PV::R_ABOUT};
+              const std::vector<int> film = {PV::R_AMBIENT, PV::R_AMBIENT_STR, PV::R_SMOOTH, PV::R_EVEN_VOLUME, PV::R_CHAPTERS_ON, PV::R_INTERFACE, PV::R_LANGUAGE, PV::R_ABOUT};
+              // (7/12: a song's have "volume equilibrado" too, after its chapters: music can be one of its places)
+              const std::vector<int> song = {PV::R_MUSIC_LOOK, PV::R_MUSIC_COLOR, PV::R_COVER_TILT, PV::R_CHAPTERS_ON, PV::R_EVEN_VOLUME, PV::R_INTERFACE, PV::R_LANGUAGE, PV::R_ABOUT};
               assert(ids(p) == (where == 0 ? film : song));
               inside(p, W, H);
               ++n;
@@ -65,7 +67,7 @@ int main() {
             // the video page
             p.panel_click(row_of(p, PV::R_VIDEO_SET), -1, 0, t); run(p, t, 0.4);
             assert(p.panel_ == PV::Panel::VideoSet);
-            assert(ids(p) == (std::vector<int>{PV::R_AMBIENT, PV::R_AMBIENT_STR, PV::R_SMOOTH, PV::R_CHAPTERS_ON}));
+            assert(ids(p) == (std::vector<int>{PV::R_AMBIENT, PV::R_AMBIENT_STR, PV::R_SMOOTH, PV::R_EVEN_VOLUME, PV::R_CHAPTERS_ON}));
             inside(p, W, H);
             assert(p.pw_ >= (int)std::lround(p.settings_w_ * p.panel_draw_s()) - 2 || p.panel_fit_ > 0);  // Settings' width
             p.key("esc", false, false, t); run(p, t, 0.3);
@@ -73,7 +75,7 @@ int main() {
             // the music page: open for choices on the home and in a film; a song's follow its scene
             p.panel_click(row_of(p, PV::R_MUSIC_SET), -1, 0, t); run(p, t, 0.4);
             assert(p.panel_ == PV::Panel::MusicSet);
-            assert(ids(p) == (std::vector<int>{PV::R_MUSIC_LOOK, PV::R_MUSIC_COLOR, PV::R_COVER_TILT, PV::R_CHAPTERS_ON}));
+            assert(ids(p) == (std::vector<int>{PV::R_MUSIC_LOOK, PV::R_MUSIC_COLOR, PV::R_COVER_TILT, PV::R_CHAPTERS_ON, PV::R_EVEN_VOLUME}));
             assert(row(p, PV::R_MUSIC_LOOK).enabled);
             inside(p, W, H);
             // back by its header, then the about page and back
@@ -89,6 +91,25 @@ int main() {
     double t = 1; p.resize(1280, 720, 2); p.reset(t);
     p.open_panel(PV::Panel::MusicSet, PV::B_MORE, t);
     assert(!row(p, PV::R_MUSIC_LOOK).enabled && !row(p, PV::R_MUSIC_LOOK).reason.empty());
+  }
+  // (10/12) the controls' background switched from "interface": the menu holds its place (the bar
+  // became a pill in the middle and took the menu with it, the switch out from under the pointer)
+  for (auto [W, H, sc] : {std::tuple{1640, 1100, 3.0}, {1280, 720, 2.0}, {1920, 1080, 2.0}, {900, 600, 1.5}}) {
+    double t = 1; PV p;
+    p.in.dur = 10000; p.in.time = 100; p.in.controls_free = true;
+    p.resize(W, H, sc); p.reset(t);
+    auto run = [&](int k) { for (int i = 0; i < k; ++i) { t += 1. / 60; p.tick(t, 1. / 60); p.take_actions(); p.prepare(t); } };
+    run(30);
+    p.open_panel(PV::Panel::Settings, PV::B_MORE, t); run(30);
+    p.open_panel(PV::Panel::Interface, PV::B_MORE, t); run(40);
+    auto at = [&] { for (int i = 0; i < (int)p.rows_.size(); ++i) if (p.rows_[i].id == PV::R_CONTROLS_FREE) return i; return -1; };
+    const Rect before = p.panel_rect();
+    for (int k = 0; k < 2; ++k) {  // on, then off again from the same place
+      const int r = at(); assert(r >= 0);
+      p.panel_click(r, 0, 0, t); p.in.controls_free = !p.in.controls_free; p.changed(t); run(90);
+      const Rect now = p.panel_rect(); assert(now.x == before.x && now.y == before.y);
+    }
+    p.close_panel(); assert(p.panel_hold_x_ < 0);
   }
   std::printf("settings_pages_test: ok (%d)\n", n);
 }

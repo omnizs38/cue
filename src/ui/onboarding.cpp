@@ -63,7 +63,10 @@ void OnboardingView::sizes() {
   const int cur = std::clamp(scale_index(), 0, kUiSizes - 1);
   for (int i = 0; i < kUiSizes; ++i) {
     double v = size_s[i] > 0 ? size_s[i] : std::max(1.0, std::round(ui_s * mult[i] / mult[cur] * 2) / 2);
-    if (i > 0) v = std::max(v, eff_s_[i - 1] + 0.5);
+    // (1.5, Biel 8/12) the small and the standard sizes: whole art px from 2 up (whole_size)
+    const bool whole = whole_size(ui_size_choice(i));
+    if (whole && v >= 2) v = std::floor(v + 0.5);
+    if (i > 0) v = std::max(v, whole ? art_next(eff_s_[i - 1]) : eff_s_[i - 1] + 0.5);
     eff_s_[i] = v;
   }
 }
@@ -89,13 +92,14 @@ void OnboardingView::set_size(int w_, int h_, double s_) {
     page_s_w_ = w; page_s_h_ = h; page_s_base_ = eff_s_[1];
     const double base = std::max(1.0, eff_s_[1]);
     const double want = std::round(base * 1.25 * 2) / 2;
-    const double room = std::floor(std::min(w / 640.0, h / 400.0) * 2) / 2;  // the composition is ~600 x 380 art
-    s = std::max(base, std::min(want, room));
+    // (1.5, 8/12: whole art px from 2 up; on the author's 4K at 175% the welcome was at 3.5)
+    const double room = art_floor(std::min(w / 640.0, h / 400.0));  // the composition is ~600 x 380 art
+    s = std::max(base, std::min(want >= 2 ? art_floor(want) : want, room));
   }
   layout();
   // a small window at a large size (or longer words): rather a half step smaller than words
   // under the footer
-  while (overflow_ && s > 1) { s = std::max(1.0, s - 0.5); layout(); }
+  while (overflow_ && s > 1) { s = art_down(s); layout(); }
   if (first) { pos_.snap(page_); dot_.snap(page_); }
   place_face(0, !face_placed_);
 }
@@ -139,7 +143,10 @@ void OnboardingView::layout() {
   // smallest windows let the smallest sizes meet at 1
   const double room = std::max(1.0, std::floor((box_.w + 1) / (double)(kDockW + 2 * kDockAir) * 2) / 2);
   const double down = std::max(0.0, big - room);
-  for (int i = 0; i < kUiSizes; ++i) ctrl_s_[i] = std::max(1.0, eff_s_[i] - down);
+  for (int i = 0; i < kUiSizes; ++i) {
+    ctrl_s_[i] = std::max(1.0, eff_s_[i] - down);
+    if (ctrl_s_[i] >= 2 && whole_size(ui_size_choice(i))) ctrl_s_[i] = art_floor(ctrl_s_[i]);  // (whole from 2 up)
+  }
 
   const double ty = by + bh + gap;
   // the footer: the way back (a word) on the picture's left edge, the page markers in the middle,

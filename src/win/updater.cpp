@@ -9,6 +9,12 @@
 
 #include "../core/version.h"
 #include "platform.h"
+#include "update_verify.h"
+#include "../core/update_sign.h"
+
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 0x00002000
+#endif
 
 #if CUE_STORE_BUILD
 // The Microsoft Store edition: the Store installs and updates Cue, so this file compiles to
@@ -53,6 +59,13 @@ bool http_get(const std::wstring& url, const wchar_t* accept, Sink sink, std::st
                               WINHTTP_NO_PROXY_BYPASS, 0);  // before Windows 8.1
   if (!ses) { err = "open"; return false; }
   WinHttpSetTimeouts(ses, 8000, 8000, 15000, 30000);
+  // (1.5, security) TLS 1.2 or newer only, as for subtitles online (a Windows 10 too old for 1.3
+  // takes 1.2 alone); GitHub takes nothing older either. The certificate is always checked
+  DWORD tls = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+  if (!WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls, sizeof tls)) {
+    tls = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls, sizeof tls);
+  }
   DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
   WinHttpSetOption(ses, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof redirect);
   bool ok = false;
@@ -157,6 +170,10 @@ DWORD WINAPI check_main(void* p) {
   if (!got) { m->kind = UpdateMsg::Failed; m->error = "check: " + err; }
   else m->found = parse_release(body, m->rel);
   if (got && !m->found) m->error = "no installer in the latest release";
+  // (1.5, security; update_sign.h) a release without the author's signature is offered, but never
+  // installed by Cue: "atualizar" opens its page (App::start_update), as a first download is
+  else if (got && m->rel.sig_url.empty()) m->error = "the latest release is not signed: its page, not installed";
+  else if (got && m->rel.sha256.empty()) m->error = "the latest release has no sha256 for its installer: its page, not installed";
   post(job->hwnd, job->msg, m);
   delete job;
   return 0;
@@ -188,13 +205,14 @@ DWORD WINAPI download_main(void* p) {
   std::wstring dir = temp_dir(), final_path = dir + L"\\" + safe_name(rel.asset_name), part = final_path + L".part";
   HANDLE f = dir.empty() || rel.sha256.empty() ? INVALID_HANDLE_VALUE :
       CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-  auto fail = [&](const std::string& why) {
+  auto fail = [&](const std::string& why, bool not_signed = false) {
     if(!dir.empty()) {DeleteFileW(part.c_str());RemoveDirectoryW(dir.c_str());}
     auto* m = new UpdateMsg;
     m->kind = UpdateMsg::Failed;
     m->manual = true;
     m->rel = rel;
     m->error = "download: " + why;
+    m->not_signed = not_signed;
     post(job->hwnd, job->msg, m);
   };
   if (f == INVALID_HANDLE_VALUE) { fail(rel.sha256.empty() ? "missing sha256 digest" : "temp file"); delete job; return 0; }
@@ -227,6 +245,27 @@ DWORD WINAPI download_main(void* p) {
   if (!header.ok()) { DeleteFileW(part.c_str()); fail("not an executable"); delete job; return 0; }
   if (rel.size > 0 && got != rel.size) { DeleteFileW(part.c_str()); fail("size mismatch"); delete job; return 0; }
   if (digest != rel.sha256) { DeleteFileW(part.c_str()); fail("sha256 mismatch"); delete job; return 0; }
+  // (1.5, security; update_sign.h) and signed by the author: the version, the name, this SHA-256
+  // and this size, with one of the keys Cue carries. Without it the installer is never run
+  {
+    std::string text, sig_err;
+    std::array<uint8_t, 64> sig{};
+    const bool sig_got = !rel.sig_url.empty() &&
+        http_get(widen(rel.sig_url), L"application/octet-stream", [&](const char* d, DWORD n) {
+          if ((int64_t)(text.size() + n) > kUpdateSignatureMax) return false;
+          text.append(d, n);
+          return true;
+        }, sig_err);
+    const std::string message = update_message(rel.version, rel.asset_name, digest, got);
+    if (!sig_got || !parse_update_signature(text, sig) || !update_signature_ok(message, sig)) {
+      DeleteFileW(part.c_str());
+      // (a .sig that could not be fetched, a network error, is a failed download: tried again later)
+      fail(!sig_got ? "signature: " + (rel.sig_url.empty() ? std::string("none") : sig_err) : "signature does not check",
+           sig_got || rel.sig_url.empty());
+      delete job;
+      return 0;
+    }
+  }
   DeleteFileW(final_path.c_str());
   if (!MoveFileW(part.c_str(), final_path.c_str())) { fail("rename"); delete job; return 0; }
   auto* m = new UpdateMsg;
@@ -234,7 +273,7 @@ DWORD WINAPI download_main(void* p) {
   m->manual = true;
   m->rel = rel;
   m->file = final_path;
-  m->error = "verified sha256 " + digest;
+  m->error = "verified sha256 " + digest + ", signed";
   post(job->hwnd, job->msg, m);
   delete job;
   return 0;

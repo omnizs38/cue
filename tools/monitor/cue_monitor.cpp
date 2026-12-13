@@ -351,6 +351,17 @@ static double g_last_spike_cpu = -100, g_last_spike_io = -100;
 static std::vector<std::string> g_crashes;
 static time_t g_start_wall;
 
+// Cue.exe, and a test build of it ("Cue-1.5-teste-13.exe"): "Cue-" and ".exe", nothing else of
+// the tools (cue-monitor, cue-som, cue-cortes, cue-preview-bench) and not Windows' "Cue" anything
+static bool is_cue(const wchar_t* exe) {
+  if (!_wcsicmp(exe, L"Cue.exe")) return true;
+  const size_t n = wcslen(exe);
+  if (n < 9 || _wcsnicmp(exe, L"Cue-", 4) != 0 || _wcsicmp(exe + n - 4, L".exe") != 0) return false;
+  for (const wchar_t* tool : {L"cue-monitor", L"cue-som", L"cue-cortes", L"cue-preview"})
+    if (!_wcsnicmp(exe, tool, wcslen(tool))) return false;
+  return true;
+}
+
 static void sample(double t) {
   // which Cue processes exist now (a helper's parent is a Cue)
   std::map<DWORD, std::pair<DWORD, DWORD>> found;  // pid -> (parent, threads)
@@ -358,7 +369,7 @@ static void sample(double t) {
   if (snap != INVALID_HANDLE_VALUE) {
     PROCESSENTRY32W e{sizeof e};
     for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e))
-      if (!_wcsicmp(e.szExeFile, L"Cue.exe")) found[e.th32ProcessID] = {e.th32ParentProcessID, e.cntThreads};
+      if (is_cue(e.szExeFile)) found[e.th32ProcessID] = {e.th32ParentProcessID, e.cntThreads};
     CloseHandle(snap);
   }
   // ended

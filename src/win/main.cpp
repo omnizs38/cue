@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <vector>
 
+#include "self_check.h"
 #include "app.h"
 #include "platform.h"
 #include "single_instance.h"
@@ -102,6 +103,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
           GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext"))))
     fn((HANDLE)-4 /*DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2*/);
   SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+  // (1.5, security) a DLL that Windows has in its own folder is taken from there, never from
+  // another one with the same name (Cue's folder, a folder a file came from), and none marked as
+  // downloaded at low integrity is loaded. Cue ships one DLL of its own (libmpv-2.dll), which
+  // Windows does not have. Asked by name: Windows 8 and later have it, a refusal changes nothing
+  {
+    struct ImageLoad { DWORD flags; };  // PROCESS_MITIGATION_IMAGE_LOAD_POLICY
+    using SetPolicyFn = BOOL(WINAPI*)(int, PVOID, SIZE_T);
+    if (auto fn = reinterpret_cast<SetPolicyFn>(reinterpret_cast<void*>(
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessMitigationPolicy")))) {
+      ImageLoad p{0x2 /*NoLowMandatoryLabelImages*/ | 0x4 /*PreferSystem32Images*/};
+      fn(10 /*ProcessImageLoadPolicy*/, &p, sizeof p);
+    }
+  }
 
   int argc = 0;
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -116,11 +130,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
       return thumb_host_main(std::find(args.begin(), args.end(), "--thumb-hwdec=auto-copy") != args.end());
     }
   }
+  for (auto& a : args) {
+    // (1.5, security; self_check.h) the self-check, and the helper it starts in the helpers' job
+    if (a == "--helper-probe") {
+      SetUnhandledExceptionFilter([](EXCEPTION_POINTERS*) -> LONG { ExitProcess(9); });
+      SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+      return helper_probe_main(std::find(args.begin(), args.end(), "--outside") != args.end());
+    }
+    if (a == "--self-check") return self_check_main();
+  }
   for (size_t i = 0; i + 4 < args.size(); ++i) {
     if (args[i] == "--sound-print") {
       // the episodes' sound helper (see sound_parts.h): silent, no window, ends with its answer
       SetUnhandledExceptionFilter([](EXCEPTION_POINTERS*) -> LONG { ExitProcess(9); });
       SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+      // (1.5, track_mix.h) "mix": which tracks of a recording in parts the first already holds
+      if (args[i + 3] == "mix") return sound_mix_main(args[i + 2], widen(args[i + 1]), args[i + 4]);
       return sound_print_main(args[i + 2], widen(args[i + 1]), args[i + 3] == "tail", std::atof(args[i + 4].c_str()) / 1000);
     }
   }
@@ -152,7 +177,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
   SingleInstance instance;
   auto route = instance.route(args);
-  if (route == SingleInstance::Result::Forwarded) return 0;
+  if (route == SingleInstance::Result::Forwarded) {
+    // (1.5, QA) said in the log before leaving: which Cue started, and that the one already open
+    // took over (it used to leave without a word, and a test build seemed not to have opened)
+    size_t files = 0;
+    for (auto& a : args) if (!a.empty() && a.rfind("--", 0) != 0) ++files;
+    cue_log_open(std::filesystem::path(data_dir()));
+    cue_log_line(std::string("second start (") + cue_exe_where() + "): " +
+                 (files ? "handed " + std::to_string(files) + (files == 1 ? " file" : " files") + " to the Cue already open"
+                        : "brought the Cue already open to the front") + ", and closed");
+    return 0;
+  }
   if (route == SingleInstance::Result::Error) {
     MessageBoxW(nullptr, widen(tr(str::win_forward_failed)).c_str(), L"Cue", MB_OK | MB_ICONWARNING);
     return 1;

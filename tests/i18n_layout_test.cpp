@@ -186,7 +186,7 @@ static void check_news(int W, int H, double s) {
   v.version = CUE_NEWS_VERSION;
   v.set_size(W, H, s);
   const Rect win{0, 0, W, H};
-  const str::Id lines[3] = {str::news_sync_line, str::news_folder_line, str::news_history_line};
+  const str::Id lines[3] = {str::news_online_line, str::news_even_line, str::news_next_line};
   for (size_t i = 0; i < v.items_.size() && i < 3; ++i) {
     expect(inside(v.items_[i], win), "news item " + std::to_string(i) + " " + R(v.items_[i]));
     std::string got;

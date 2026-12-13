@@ -152,6 +152,12 @@ int main() {
     e.key("pageup", false, false, 2); assert(jump(e) == 1180);   // under 3 s in: the one before
     PlayView z = fresh(100, eight);
     z.key("pageup", false, false, 2); assert(jump(z) == 0);      // the first one: its start
+    // (1.5, 11/12) the note leaves with a jump of another kind (Shift+→ said "capítulo 1 ·
+    // Abertura" over the end of the film); another note is left alone
+    assert(z.toast_text_ == "cap\xc3\xadtulo 1 \xc2\xb7 Abertura");
+    z.key("right", true, false, 2.2); z.take_actions(); assert(z.toast_text_.empty());
+    z.toast("legenda +0,1 s", nullptr, 2.3); z.key("right", true, false, 2.4); z.take_actions();
+    assert(z.toast_text_ == "legenda +0,1 s");
     // a jump of another kind in between: the next press counts from the film again
     PlayView m = fresh(2000, eight);
     m.key("pagedown", false, false, 2); assert(jump(m) == 3000);
@@ -203,6 +209,14 @@ int main() {
     mi.in.mini_player = true; mi.resize(400, 225, 1); mi.changed(2.1);
     for (int i = 0; i < 10; ++i) mi.tick(2.1 + i / 60.0, 1 / 60.0);
     assert(mi.panel_ == PlayView::Panel::None);
+    // (1.5, 11/12) a Matroska chapter at 4 s comes from the engine 0.021 s early (its first frame's
+    // delay): the list says 0:04, where the bar is once there; half a second before is still 0:59
+    {
+      PlayView mk = fresh(6, {{0, "Abertura"}, {3.979, "A travessia"}, {7.9999996, "Fim do meio"}, {59.5, "Quase"}, {119.92, "Fim"}});
+      mk.open_panel(PlayView::Panel::Chapters, PlayView::B_MORE, 2);
+      assert(mk.rows_[mk.cc_first_ + 1].right == "0:04" && mk.rows_[mk.cc_first_ + 2].right == "0:08" &&
+             mk.rows_[mk.cc_first_ + 3].right == "0:59" && mk.rows_[mk.cc_first_ + 4].right == "2:00");
+    }
     // a long list scrolls, with the playing chapter in view when it opens
     std::vector<Chapter> many;
     for (int i = 0; i < 120; ++i) many.push_back({i * 50.0, "Cena " + std::to_string(i + 1)});

@@ -1,4 +1,5 @@
 #include "release.h"
+#include "update_sign.h"
 
 #include <algorithm>
 #include <cctype>
@@ -117,5 +118,14 @@ bool parse_release(const std::string& json, ReleaseInfo& out) {
     if (ok) out.sha256 = hex;
   }
   if (out.asset_url.rfind("https://", 0) != 0) return false;
+  // (1.5, security) the author's signature of it: "<the installer's name>.sig", exactly
+  out.sig_url.clear();
+  for (auto& a : j["assets"].a) {
+    if (a["name"].str() != out.asset_name + ".sig") continue;
+    const std::string url = a["browser_download_url"].str();
+    const int64_t size = a["size"].integer<int64_t>(-1);
+    if (url.rfind("https://", 0) == 0 && size > 0 && size <= kUpdateSignatureMax) out.sig_url = url;
+    break;
+  }
   return true;
 }

@@ -20,6 +20,7 @@ constexpr double kPairLifetime = 120;
 constexpr int kCodeDigits = 6;
 constexpr size_t kMaxTokens = 8;     // phones remembered; the oldest is forgotten past this
 constexpr size_t kMaxEvents = 256;
+constexpr size_t kMaxOnlineRows = 40;  // (1.5) the online versions the phone is told about
 constexpr size_t kAuthEventLimit = 192; // reserve space for disconnects of all 24 clients
 inline bool event_room(size_t queued, bool command) { return queued < (command ? 128 : kMaxEvents); }
 inline bool auth_event_room(size_t queued) { return queued < kAuthEventLimit; }
@@ -99,6 +100,14 @@ std::string next_episode(std::string_view current, const std::vector<std::string
 // name that differs from this one only in its numbers ("[Sub] Show - 01 [1080p]" -> "- 02"):
 // the next such name. Anything else in the folder (another film, a song) is never offered.
 std::string next_in_series(std::string_view current, const std::vector<std::string>& siblings);
+// (1.5, users: "seria ideal se o player carregasse sozinho o resto dos arquivos da pasta, já em
+// ordem") The series `current` belongs to, as its folder has it, in the order next_in_series walks
+// it: by season and episode (2 before 10), else by the number its name differs in; `current` is
+// in it (its own place, the episodes before it first). Only videos of the same show; one name per
+// episode (the one next_in_series would pick; `current` itself when it is one of two of an
+// episode). At most `limit` names, kept around `current` (up to a fifth of them before it). Just
+// `current` when it is not part of a series.
+std::vector<std::string> series_files(std::string_view current, const std::vector<std::string>& siblings, size_t limit = 512);
 // Two or more playable files numbered as episodes: shown as a series (a stack, not a folder).
 bool looks_like_series(const std::vector<std::string>& names);
 // `path` is `root` or inside it (case-insensitive, either slash, no ".." tricks).
@@ -107,7 +116,8 @@ bool path_within(std::string_view root, std::string_view path);
 // ── what the two sides say ──────────────────────────────────────────
 struct State {
   bool playing_view = false;     // a file is open (else the home)
-  std::string file;              // shown name
+  std::string file;              // the file's name (what the queue's rows are matched by)
+  std::string name;              // (1.5, 8/12) a film's name as people say it ("Severance · S02E03"), shown; "" the file's
   std::string title, artist;     // music: the song's title and artist (as the computer shows them)
   double pos = 0, dur = 0, speed = 1, volume = 100;
   bool paused = true, muted = false, ended = false, audio_only = false;
@@ -133,12 +143,21 @@ struct State {
   std::string queue_notice;
   bool next_auto = false;
   std::string next;              // the next episode's name, or ""
+  long long next_id = -1;        // (1.5, 10/12) the queue item next plays (shuffle's pick); -1: the row under the playing one
   std::string prev;              // the file before this one in the queue (what "prev" opens), or ""
   std::string skip;              // a part to skip playing now ("opening", "ending", "recap", "preview"), or ""
   double skip_to = 0;            // where its skip lands (seconds)
   // a film's chapters (start, name; "" unnamed), when the PC has them on and there are two or
   // more: the phone lists them and marks them on its timeline (none: the PC's choice is off)
   std::vector<std::pair<double, std::string>> chapters;
+  // (1.5, 7/12) the subtitles found online, as the PC's "online" page shows them: only for a film
+  // that can look (a build with the service's key, a file on this PC)
+  struct OnlineRow { std::string label, word; bool chosen = false; };  // "WEB · 1080p", "seu arquivo"
+  bool online_available = false, online_auto = false;
+  int online_state = 0;  // 0 not looked yet, 1 looking, 2 found, 3 none, 4 offline, 5 busy, 6 the day's limit
+  std::vector<OnlineRow> online;  // best first; at most kMaxOnlineRows
+  // (1.5, 7/12) the PC's switches the phone has too, and whether its window fills the screen
+  bool even_volume = false, auto_next = true, fullscreen = false;
   std::string color = "#a0508f"; // the film's light (the phone glows with it)
   std::string lang;              // Cue's interface language tag; the page reloads its words when it changes
 };
@@ -154,6 +173,7 @@ struct Command {
   std::string credential;  // internal connection identity
   bool path_validated = false;  // internal only; never accepted from JSON
   std::string path;
+  std::string label;  // (1.5) online-pick: the version's label as the phone showed it
 };
 bool parse_command(std::string_view json, Command& out);
 
@@ -167,5 +187,11 @@ std::string listing_json(const std::string& title, const std::string& path, cons
                          const std::vector<Entry>& entries);
 
 std::string escape(std::string_view s);  // a JSON string, quoted
+// The words the phone's page is sent (in Cue's language): its own ("remote.*", "queue.*"), and
+// the PC's where the phone says the same thing (skip a part, the online page, two switches, the
+// full screen button, the decimal separator)
+bool page_word(std::string_view key);
+// (1.5) at most `max` bytes, cut between characters, "…" after a cut
+std::string cut_text(std::string s, size_t max);
 
 }  // namespace remote

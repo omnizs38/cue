@@ -8,6 +8,7 @@
 #include "remote_proto.h"
 #include "file_io.h"
 #include "secret_store.h"
+#include "audio_mode.h"
 
 #include <algorithm>
 #include <cmath>
@@ -160,6 +161,12 @@ static void read_media(const JVal& r, RecentItem& it, const SubStyle& def) {
   it.aid = r["aid"].integer<int64_t>(-1);
   it.sid_lang = r["slang"].str();
   it.aid_lang = r["alang"].str();
+  it.sid_file = r["sfile"].str();
+  if (r["heard"].t == JVal::Obj)
+    for (const auto& [k, v] : r["heard"].o) {
+      if (it.heard.size() >= 32) break;
+      if (v.t == JVal::Str && !k.empty() && v.str().size() <= 16) it.heard.emplace_back(k, v.str());
+    }
   it.sub_visible = r["subvis"].boolean(true);
   it.sub_delay = std::clamp(r["delay"].num(0), -600.0, 600.0);
   it.ended = r["ended"].boolean(false);
@@ -205,6 +212,11 @@ bool SettingsStore::parse(const std::string& text) {
   home_folder_on = !home_folder.empty() && pf["home_folder_on"].boolean(false);
   mini_sub_size = std::clamp(pf["mini_sub_size"].integer(0), 0, 2);
   smooth_motion = pf["smooth_motion"].boolean(false);
+  even_volume = pf["even_volume"].boolean(false);
+  even_where = (int)even_where_named(pf["even_where"].str("smart"));  // (an unknown word: smart)
+  auto_next = pf["auto_next"].boolean(true);
+  online_auto = pf["online_auto"].boolean(false);
+  online_asked = online_auto || pf["online_asked"].boolean(false);
   sub_sync_auto = pf["sub_sync"].str("auto") != "manual";
   sub_sync_streak = std::clamp(pf["sub_sync_streak"].integer(0), 0, 1000);
   sub_sync_last_fail = pf["sub_sync_last_fail"].str();
@@ -217,9 +229,12 @@ bool SettingsStore::parse(const std::string& text) {
   ambient = pf["ambient"].boolean(true);
   // v3 made the light softer by default: older files start again from the new default
   ambient_strength = schema >= 3 ? std::clamp(pf["ambient_strength"].num(0.15), 0.05, 1.0) : 0.15;
+  {
+    const JVal& pic = pf["picture"];
+    picture_default = PictureSteps{pic["bright"].integer<int>(0), pic["contrast"].integer<int>(0), pic["color"].integer<int>(0),
+                                   pic["sharp"].integer<int>(0)}.clamped();
+  }
   resume = pf["resume"].boolean(true);
-  slang = pf["slang"].str();
-  alang = pf["alang"].str();
   onboarded = pf["onboarded"].boolean(false);
   news_seen = pf["news_seen"].str();
   news_closed = pf["news_closed"].str();
@@ -285,6 +300,20 @@ bool SettingsStore::parse(const std::string& text) {
     if (syncs_kept.size() >= kKeptSyncs) break;
     TrackSync ts;
     if (e.t == JVal::Obj && read_sync(e, ts) && !ts.print.empty()) syncs_kept.push_back(std::move(ts));
+  }
+  series_langs.clear();
+  for (const JVal& e : j["series"].a) {
+    if (series_langs.size() >= kSeriesLangs) break;
+    if (e.t != JVal::Obj || e["k"].str().empty() || e["k"].str().size() > 1024) continue;
+    SeriesLang l;
+    l.key = e["k"].str();
+    l.has_sub = e["sub"].boolean(false);
+    l.slang = e["s"].str();
+    l.skind = std::clamp(e["sk"].integer<int>(0), 0, 2);
+    l.alang = e["a"].str();
+    l.used = e["u"].integer<int64_t>(0);
+    if (l.slang.size() > 16 || l.alang.size() > 16) continue;
+    series_langs.push_back(std::move(l));
   }
   load_status = schema < kSchema ? "migrated" : "ok";
   return true;
@@ -357,6 +386,11 @@ std::string SettingsStore::json() const {
   o += b;
   std::snprintf(b, sizeof b, "    \"ambient_strength\": %.2f,\n", ambient_strength);
   o += b;
+  if (!picture_default.plain()) {  // (written only when it is not the file's own picture)
+    std::snprintf(b, sizeof b, "    \"picture\": {\"bright\": %d, \"contrast\": %d, \"color\": %d, \"sharp\": %d},\n",
+                  picture_default.bright, picture_default.contrast, picture_default.color, picture_default.sharp);
+    o += b;
+  }
   o += std::string("    \"controls_free\": ") + (controls_free ? "true" : "false") + ",\n";
   o += "    \"music_look\": " + std::to_string(music_look) + ",\n";
   o += std::string("    \"music_mono\": ") + (music_mono ? "true" : "false") + ",\n";
@@ -370,6 +404,11 @@ std::string SettingsStore::json() const {
   }
   o += "    \"mini_sub_size\": " + std::to_string(mini_sub_size) + ",\n";
   o += std::string("    \"smooth_motion\": ") + (smooth_motion ? "true" : "false") + ",\n";
+  if (even_volume) o += "    \"even_volume\": true,\n";  // (written only when on)
+  if (even_where != 0) o += std::string("    \"even_where\": \"") + even_where_name(even_where_of(even_where)) + "\",\n";  // (only when not smart)
+  if (!auto_next) o += "    \"auto_next\": false,\n";  // (written only when off)
+  if (online_auto) o += "    \"online_auto\": true,\n";
+  else if (online_asked) o += "    \"online_asked\": true,\n";
   o += std::string("    \"sub_sync\": ") + (sub_sync_auto ? "\"auto\"" : "\"manual\"") + ",\n";
   if (sub_sync_streak > 0) o += "    \"sub_sync_streak\": " + std::to_string(sub_sync_streak) + ",\n";
   if (!sub_sync_last_fail.empty()) o += "    \"sub_sync_last_fail\": " + json_quote(sub_sync_last_fail) + ",\n";
@@ -400,8 +439,7 @@ std::string SettingsStore::json() const {
     o += ", \"credentials\": [";
     for (size_t i = 0; i < remote_sealed.size(); ++i) o += (i ? ", " : "") + json_quote(remote_sealed[i]);
   }
-  o += "]},\n";
-  o += "    \"slang\": " + json_quote(slang) + ", \"alang\": " + json_quote(alang) + "\n  },\n";
+  o += "]}\n  },\n";
   // session
   o += "  \"session\": {\n";
   std::snprintf(b, sizeof b, "    \"eggs\": %d,\n    \"dock\": {\"anchor\": %d, \"fx\": %.4f, \"fy\": %.4f}", eggs_seen,
@@ -427,7 +465,13 @@ std::string SettingsStore::json() const {
     std::snprintf(b, sizeof b, "{\"pos\": %.2f, \"dur\": %.2f, \"last\": %lld", pos, dur, (long long)r.last);
     o += (i ? ",\n    " : "\n    ") + std::string(b) + ", \"path\": " + json_quote(r.path);
     if (r.sid >= 0) o += ", \"sid\": " + std::to_string(r.sid) + ", \"slang\": " + json_quote(r.sid_lang);
+    if (r.sid > 0 && !r.sid_file.empty()) o += ", \"sfile\": " + json_quote(r.sid_file);
     if (r.aid >= 0 || r.aid == -2) o += ", \"aid\": " + std::to_string(r.aid) + ", \"alang\": " + json_quote(r.aid_lang);
+    if (!r.heard.empty()) {
+      o += ", \"heard\": {";
+      for (size_t k = 0; k < r.heard.size(); ++k) o += (k ? ", " : "") + json_quote(r.heard[k].first) + ": " + json_quote(r.heard[k].second);
+      o += "}";
+    }
     if (!r.sub_visible) o += ", \"subvis\": false";
     if (r.ended) o += ", \"ended\": true";
     if (std::fabs(r.sub_delay) > 0.001) { std::snprintf(b, sizeof b, ", \"delay\": %.3f", r.sub_delay); o += b; }
@@ -447,6 +491,17 @@ std::string SettingsStore::json() const {
   if (!kept.empty()) {
     o += ",\n  \"syncs_kept\": [";
     for (size_t k = 0; k < kept.size(); ++k) o += (k ? ",\n    " : "\n    ") + sync_json(kept[k]);
+    o += "\n  ]";
+  }
+  // (1.5) the series' languages chosen by hand
+  if (!series_langs.empty()) {
+    o += ",\n  \"series\": [";
+    for (size_t k = 0; k < series_langs.size() && k < kSeriesLangs; ++k) {
+      const SeriesLang& l = series_langs[k];
+      o += (k ? ",\n    " : "\n    ") + std::string("{\"k\": ") + json_quote(l.key) + ", \"sub\": " + (l.has_sub ? "true" : "false") +
+           ", \"s\": " + json_quote(l.slang) + ", \"sk\": " + std::to_string(l.skind) + ", \"a\": " + json_quote(l.alang) +
+           ", \"u\": " + std::to_string((long long)l.used) + "}";
+    }
     o += "\n  ]";
   }
   o += "\n}\n";
@@ -634,6 +689,53 @@ void SettingsStore::fold_syncs(const RecentItem& r, int64_t now) { fold_into(syn
 void SettingsStore::clear_recents(int64_t now) {
   for (auto it = recents.rbegin(); it != recents.rend(); ++it) fold_syncs(*it, now);
   recents.clear();
+  series_langs.clear();  // (the series' names are the files' names: forgotten with them)
+}
+
+// ── (1.5, 9/12) a series' languages ──
+std::string SettingsStore::series_key(const std::string& media_path) {
+  const std::string p = normalize_path(media_path);
+  const size_t slash = p.find_last_of("/\\");
+  const std::string folder = slash == std::string::npos ? std::string() : p.substr(0, slash);
+  const std::string name = slash == std::string::npos ? p : p.substr(slash + 1);
+  int season = 0, episode = 0;
+  if (!remote::episode_of(name, season, episode)) return {};
+  std::string title = remote::series_title(name);
+  for (char& c : title) c = (char)std::tolower((unsigned char)c);
+  if (title.empty()) return {};
+  return folder + "|" + title;
+}
+const SettingsStore::SeriesLang* SettingsStore::series_for(const std::string& media_path) const {
+  const std::string key = series_key(media_path);
+  if (key.empty()) return nullptr;
+  for (const SeriesLang& l : series_langs) if (l.key == key) return &l;
+  return nullptr;
+}
+SettingsStore::SeriesLang* SettingsStore::series_touch(const std::string& media_path, int64_t now) {
+  const std::string key = series_key(media_path);
+  if (key.empty()) return nullptr;
+  for (size_t i = 0; i < series_langs.size(); ++i)
+    if (series_langs[i].key == key) {
+      SeriesLang l = series_langs[i];
+      series_langs.erase(series_langs.begin() + (long)i);
+      l.used = now;
+      series_langs.insert(series_langs.begin(), l);
+      return &series_langs.front();
+    }
+  SeriesLang l;
+  l.key = key;
+  l.used = now;
+  series_langs.insert(series_langs.begin(), l);
+  if (series_langs.size() > kSeriesLangs) series_langs.resize(kSeriesLangs);
+  return &series_langs.front();
+}
+bool SettingsStore::series_sub_none(const std::string& media_path, int64_t now) {
+  SeriesLang* l = series_touch(media_path, now);
+  if (!l) return false;
+  l->has_sub = true;
+  l->slang.clear();
+  l->skind = 0;
+  return true;
 }
 
 const TrackSync* SettingsStore::sync_like(const std::string& print, const std::string& key, const RecentItem* except) const {

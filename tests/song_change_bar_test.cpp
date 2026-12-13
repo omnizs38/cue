@@ -158,5 +158,81 @@ int main() {
     p.queue_event({QueueView::Action::Play, 2, 1}, t);
     assert(p.panel_ == PlayView::Panel::None);
   }
-  std::puts("Song change: music's bar holds still between songs, follows its scene and a resize, the cleared list stays music's, a pick keeps music's list open, and music's while the song changes (card and beside) passed");
+  // (1.5, 11/12, the author's deep test) shuffle and repeat clicked on the bar with music's list
+  // open: the list stays (they change its "next"); another button of the bar still closes it
+  for (auto [W, H, s] : {std::tuple{1600, 900, 2.0}, std::tuple{2571, 1108, 1.75}, std::tuple{1280, 720, 1.5}}) {
+    PlayView p;
+    p.in.dur = 200; p.in.audio_only = true; p.in.has_cover = true; p.in.cover_scene = true; p.in.cover_art = true;
+    p.in.music_title = "DNA"; p.in.music_artist = "Number Teddie"; p.in.music_scene = MusicScene::wide();
+    p.in.queue_active = true; p.in.has_prev = p.in.has_next = true;
+    for (uint32_t i = 1; i <= 4; ++i) p.in.queue.push_back({i, "song " + std::to_string(i) + ".mp3", i == 1, true});
+    p.set_base_scale(s); p.resize(W, H, s);
+    double t = 1; p.reset(t);
+    auto frames = [&](int n) {
+      for (int i = 0; i < n; ++i) {
+        int top = H; Rect d = p.blur_cloud().controls; if (d.h > 0 && d.cy() > H / 2) top = d.y;
+        p.in.music_view = music_view(p.in.music_scene, music_frame_for(W, H, s), W, H, top, p.music_centre_below(), p.music_stack_above(), -1, p.music_list_beside());
+        p.changed(t); p.activity(t); t += 1 / 60.; p.tick(t, 1 / 60.);
+      }
+    };
+    frames(30);
+    p.open_panel(PlayView::Panel::Queue, PlayView::B_QUEUE, t);
+    frames(60);
+    assert(p.panel_ == PlayView::Panel::Queue);
+    auto click = [&](int id) {
+      const Rect d = p.dock_rect();
+      for (const auto& hb : p.hots_)
+        if (hb.id == id) {
+          const int x = d.x + hb.r.cx(), y = d.y + hb.r.cy();
+          assert(p.hit_dock(x, y) == id);
+          p.mouse_move(x, y, t); p.mouse_down(x, y, t); p.mouse_up(x, y, t);
+          frames(20);
+          return true;
+        }
+      return false;
+    };
+    p.take_actions();
+    assert(click(PlayView::B_SHUFFLE));
+    bool shuffled = false;
+    for (auto& a : p.take_actions()) shuffled |= a.a == PA::Shuffle;
+    assert(shuffled && p.panel_ == PlayView::Panel::Queue);
+    const int loop0 = (int)p.in.loop_all * 2 + (int)p.in.loop;
+    assert(click(PlayView::B_LOOP));
+    assert(p.panel_ == PlayView::Panel::Queue && (int)p.in.loop_all * 2 + (int)p.in.loop != loop0);
+    // (1.5, 11/12) the window's maximize at the first click, the list still open
+    {
+      const Rect m = p.chrome.rect(WindowChrome::Max, W);
+      p.mouse_move(m.cx(), m.cy(), t); p.activity(t);
+      frames(30);
+      p.mouse_move(m.cx(), m.cy(), t);
+      assert(p.chrome.hit(m.cx(), m.cy(), W) == WindowChrome::Max);
+      p.take_actions();
+      p.mouse_down(m.cx(), m.cy(), t); p.mouse_up(m.cx(), m.cy(), t);
+      frames(5);
+      int maxed = 0;
+      for (auto& a : p.take_actions()) maxed += a.a == PA::WinMax;
+      assert(maxed == 1 && p.panel_ == PlayView::Panel::Queue);
+    }
+    assert(click(PlayView::B_MORE) && p.panel_ != PlayView::Panel::Queue);
+  }
+  // the same with another menu open: the menu closes and the window's button acts at once
+  {
+    PlayView p;
+    p.in.dur = 600; p.in.time = 10;
+    p.resize(1600, 900, 2.0);
+    double t = 1; p.reset(t); p.changed(t);
+    for (int i = 0; i < 20; ++i) { t += 1 / 60.; p.tick(t, 1 / 60.); }
+    p.open_panel(PlayView::Panel::More, PlayView::B_MORE, t);
+    for (int i = 0; i < 30; ++i) { t += 1 / 60.; p.tick(t, 1 / 60.); }
+    const Rect m = p.chrome.rect(WindowChrome::Max, 1600);
+    p.mouse_move(m.cx(), m.cy(), t);
+    for (int i = 0; i < 30; ++i) { t += 1 / 60.; p.tick(t, 1 / 60.); }
+    p.mouse_move(m.cx(), m.cy(), t);
+    p.take_actions();
+    p.mouse_down(m.cx(), m.cy(), t); p.mouse_up(m.cx(), m.cy(), t);
+    int maxed = 0;
+    for (auto& a : p.take_actions()) maxed += a.a == PA::WinMax;
+    assert(maxed == 1 && p.panel_ == PlayView::Panel::None);
+  }
+  std::puts("Song change: music's bar holds still between songs, follows its scene and a resize, the cleared list stays music's, a pick keeps music's list open, music's while the song changes (card and beside), and shuffle and repeat leave music's list open passed");
 }

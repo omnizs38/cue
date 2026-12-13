@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
     const double s = ui_scale(dpi, cw, ch, ui_size);
     MusicFrame fr = music_frame_for(cw, ch, music_frame_scale(dpi, cw, ch, ui_size), MusicFrame::Card, dpi / 96.0);  // (App)
     double ps = s;  // (music keeps the screen's size: App::play_scale)
-    if (music_frame_stacked(fr)) ps = std::max(ps, music_compact_scale(s, cw, ch, ui_size, ui_base_scale(dpi, ui_size)));
+    if (music_frame_stacked(fr)) ps = std::max(ps, music_compact_scale_for(dpi, s, cw, ch, ui_size));
     if (fr == MusicFrame::Micro || fr == MusicFrame::Strip) ps = std::max(ps, music_small_scale(dpi, cw, ch, ui_size, fr == MusicFrame::Strip));  // (App::play_scale)
     if (fr == MusicFrame::Scene) ps = std::max(ps, music_wide_scale(dpi, cw, ch, ui_size));
     PlayView pv;

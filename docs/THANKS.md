@@ -22,6 +22,11 @@ Cue is made by Gabriel Benzoni at .tinypeep. These people helped make it better.
   are sealed on the PC with DPAPI, and updates are fetched only from GitHub's own hosts. The
   idea and much of the design are theirs; the review is in SECURITY.md.
 
+- **omni38** (GitHub: https://github.com/omnizs38): an audit in pull request #29. Since 1.5 the
+  phone remote remembers which folders are series and keeps the pictures it uses most, an update
+  that cannot be checked opens its page instead of failing, and the MSVC build links the subtitle
+  sync's speech detector.
+
 ## Testing and feedback
 
 - **DetroNot74** (GitHub: https://github.com/DetroNot74): careful bug reports with

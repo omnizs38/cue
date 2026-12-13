@@ -1,3 +1,4 @@
+#include "../src/core/same_names.h"
 #include "../src/core/queue.h"
 #include "../src/core/remote_proto.h"
 #include "../src/ui/play.h"
@@ -62,10 +63,34 @@ int main() {
     assert(MediaQueue::without_first({"x.mkv"},"y.mkv").size()==1);
   }
   {
+    // (1.5, 11/12) "+ pasta" on a folder whose songs are already listed: only the new ones come
+    MediaQueue q;q.append({"C:\\M\\song.mp3","C:\\M\\song-vorbis.ogg"});
+    auto batch=q.without_listed({"c:/m/SONG.mp3","C:\\M\\a.flac","C:\\M\\song-vorbis.ogg","C:\\M\\b.wav"});
+    assert((batch==std::vector<std::string>{"C:\\M\\a.flac","C:\\M\\b.wav"}));
+    q.append(batch);assert(q.items().size()==4);
+    assert(q.without_listed({"C:\\M\\a.flac"}).empty());
+    assert(MediaQueue().without_listed({"x","y"}).size()==2);
+  }
+  {
+    // (1.5, 11/12) names that differ only in the file's extension: each says its own
+    std::vector<std::string> names={"film-chapters","film-chapters","film","audio","Audio","song"};
+    same_names::mark(names,{"C:\\m\\film-chapters.mkv","C:\\m\\film-chapters.MP4","C:\\m\\film.mp4","C:\\m\\audio.flac","c:/M/AUDIO.mp3","C:\\m\\song.mp3"});
+    assert(names[0]=="film-chapters \xc2\xb7 mkv"&&names[1]=="film-chapters \xc2\xb7 mp4"&&names[2]=="film");
+    assert(names[3]=="audio \xc2\xb7 flac"&&names[4]=="Audio \xc2\xb7 mp3"&&names[5]=="song");
+    // the same name in two folders, or the same file twice: nothing to tell apart by an extension
+    std::vector<std::string> other={"film","film","film","film"};
+    same_names::mark(other,{"C:\\a\\film.mkv","C:\\b\\film.mp4","C:\\c\\film.mkv","C:\\c\\film.mkv"});
+    assert((other==std::vector<std::string>{"film","film","film","film"}));
+    // titles that only happen to match (two songs called "Intro"): left alone
+    std::vector<std::string> intro={"Intro","Intro"};
+    same_names::mark(intro,{"C:\\a\\01 Intro.mp3","C:\\b\\Intro.flac"});
+    assert(intro[0]=="Intro"&&intro[1]=="Intro");
+  }
+  {
     MediaQueue q;q.append({"a","b","c"});assert(!q.previous());
     q.select(q.items()[0].id);assert(!q.previous()&&q.next()->path=="b");
     q.select(q.items()[2].id);assert(q.previous()->path=="b");
     q.remove(q.items()[2].id);assert(q.previous()->path=="b");  // the removed playing entry's predecessor
   }
-  puts("Queue: stable IDs, audio/video order, duplicate paths, playing-file seed, current removal, end, cap, repeated mutation, strict remote commands and transient UI passed");
+  puts("Queue: stable IDs, audio/video order, duplicate paths, playing-file seed, a folder adding only what is not listed, names told apart by their extension, current removal, end, cap, repeated mutation, strict remote commands and transient UI passed");
 }

@@ -1,5 +1,6 @@
 #include "json.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cmath>
 #include <cstdlib>
@@ -43,6 +44,13 @@ struct P {
   bool str(std::string& out) {
     if (s[i] != '"') return false;
     ++i;
+    // (1.5, 8/12) its room taken once, up to its closing quote (read, it is never longer): growing a
+    // character at a time left earlier copies of it in freed memory, a session's token among them
+    {
+      size_t j = i;
+      while (j < s.size() && s[j] != '"') j += s[j] == '\\' ? 2 : 1;
+      out.reserve(out.size() + std::min(j, s.size()) - i);
+    }
     while (i < s.size() && s[i] != '"') {
       char c = s[i++];
       if ((unsigned char)c < 32) return false;

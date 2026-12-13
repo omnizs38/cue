@@ -135,7 +135,11 @@ AssLayout ass_layout(const std::vector<std::string>& lines) {
     if (line.size() > 2 && line[0] == '[') events = line == "[Events]";
     if (!events || line.rfind("Format:", 0) != 0) continue;
     auto names = split_fields(line.substr(7), 64);
+    // (1.5) a Format line names its own fields: one it leaves out is not there (a file with
+    // "Format: Start, End, Text" read the 4th field of a 3-field line)
+    l = AssLayout{};
     l.count = names.size();
+    l.start = l.end = l.style = l.text = std::string::npos;
     for (size_t i = 0; i < names.size(); ++i) {
       const std::string n = trim(names[i]);
       if (n == "Start") l.start = i;
@@ -153,12 +157,12 @@ bool parse_ass(const std::string& text, Subtitle& out) {
   for (size_t i = 0; i < lines.size(); ++i) {
     if (lines[i].rfind("Dialogue:", 0) != 0) continue;
     auto f = split_fields(lines[i].substr(9), l.count);
-    if (f.size() < l.count) continue;
+    if (f.size() < l.count || l.start >= f.size() || l.end >= f.size() || l.text >= f.size()) continue;
     Cue c;
     c.start = parse_time(trim(f[l.start]));
     c.end = parse_time(trim(f[l.end]));
     c.text = f[l.text];
-    c.style = trim(f[l.style]);
+    if (l.style < f.size()) c.style = trim(f[l.style]);
     c.raw_index = i;
     if (c.start >= 0 && c.end > c.start) out.cues.push_back(c);
   }
@@ -846,9 +850,9 @@ std::string retimed_copy(const Subtitle& sub, const std::vector<double>& start, 
     const AssLayout l = ass_layout(lines);
     for (size_t i = 0; i < sub.cues.size(); ++i) {
       const Cue& c = sub.cues[i];
-      if (c.raw_index >= lines.size()) continue;
+      if (c.raw_index >= lines.size() || lines[c.raw_index].rfind("Dialogue:", 0) != 0) continue;
       auto f = split_fields(lines[c.raw_index].substr(9), l.count);
-      if (f.size() < l.count) continue;
+      if (f.size() < l.count || l.start >= f.size() || l.end >= f.size()) continue;
       f[l.start] = ass_time(at(start, i, c.start));
       f[l.end] = ass_time(at(end, i, c.end));
       std::string line = "Dialogue:";

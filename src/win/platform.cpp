@@ -147,14 +147,14 @@ std::vector<std::string> open_file_dialog(HWND owner, DialogKind kind) {
   return out;
 }
 
-std::string pick_folder_dialog(HWND owner) {
+std::string pick_folder_dialog(HWND owner, const std::string& title) {
   std::string out;
   IFileOpenDialog* dlg = nullptr;
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return out;
   DWORD opts = 0;
   dlg->GetOptions(&opts);
   dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-  dlg->SetTitle(widen(tr(str::remote_add_folder)).c_str());
+  dlg->SetTitle(widen(title.empty() ? tr(str::remote_add_folder) : title).c_str());
   dialog_recent(dlg);
   if (SUCCEEDED(dlg->Show(owner))) {
     IShellItem* item = nullptr;

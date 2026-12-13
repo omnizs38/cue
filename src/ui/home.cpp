@@ -1583,7 +1583,7 @@ void HomeView::render(Canvas& c, double now) {
         kk = k * src_rec_.v * src_rec_.v;
         // (drawn as a whole line centred on what is left of it: its words close in from both sides)
         const int full = r_menu_items_.back().h;
-        ir.y -= (full - ir.h) / 2 / (int)s * (int)s;
+        ir.y -= (full - ir.h) / 2 / div_px(s) * (int)s;
         ir.h = full;
       }
       struct Unclip { Canvas& c; bool on, was; Rect had; ~Unclip() { if (on) { if (was) c.set_clip(had); else c.reset_clip(); } } } unclip{c, part, clip_was, clip_had};
@@ -1606,7 +1606,7 @@ void HomeView::render(Canvas& c, double now) {
         if (show > 0) {
           Rect xr = r_forget_; xr.y -= dy;
           if (hf > 0) c.cornered(xr.grow(-2 * (int)s), s, p.hover, hf * k);
-          c.bitmap(bmp("x-small"), xr.x + (xr.w - 3 * (int)s) / 2 / (int)s * (int)s, ir.y + (ir.h - 3 * s) / 2 / s * s, s, mix(p.dim, p.fg, hf), show * k);
+          c.bitmap(bmp("x-small"), xr.x + (xr.w - 3 * (int)s) / 2 / div_px(s) * (int)s, ir.y + (ir.h - 3 * s) / 2 / s * s, s, mix(p.dim, p.fg, hf), show * k);
         }
       }
       bool chosen = (id >= kLangOpt && id - kLangOpt - 1 == language) ||

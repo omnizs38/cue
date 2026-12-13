@@ -249,7 +249,7 @@ bool block_head(const uint8_t* p, size_t n, int& track, int& rel, size_t& head) 
   return true;
 }
 
-bool read_mkv(File& f, std::vector<Track>& out, ReadStats* stats, bool with_text, int text_number) {
+bool read_mkv(File& f, std::vector<Track>& out, ReadStats* stats, bool with_text, int text_number, size_t cap = 0) {
   El head;
   if (!element(f, 0, f.size(), head) || head.id != 0x1A45DFA3 || head.unknown) return false;
   El seg;
@@ -328,7 +328,11 @@ bool read_mkv(File& f, std::vector<Track>& out, ReadStats* stats, bool with_text
           blk.time = time * unit;
           if (pos.dur) blk.duration = pos.dur * unit;
           // the block itself, for its text (or its pictures' count), when the index says where
-          const bool look = it->second.t.codec == "S_HDMV/PGS" || (with_text && (text_number < 0 || pos.track == text_number)) || !pos.dur;
+          bool look = it->second.t.codec == "S_HDMV/PGS" || (with_text && (text_number < 0 || pos.track == text_number)) || !pos.dur;
+          // (first_words: that track's first lines only)
+          if (cap) look = pos.track == text_number && blocks[pos.track].size() < cap;
+          if (cap && pos.track != text_number) continue;
+          if (cap && blocks[pos.track].size() >= cap) continue;
           if (look && pos.rel != ~0ull) {
             if (stats) ++stats->blocks_read;
             auto& cl = clusters[pos.cluster];
@@ -367,7 +371,7 @@ bool read_mkv(File& f, std::vector<Track>& out, ReadStats* stats, bool with_text
   if (stats) stats->from_index = all_indexed;
 
   // 2. no index for some track: walk every cluster, keep only the subtitle blocks
-  if (!all_indexed && first_cluster) {
+  if (!all_indexed && first_cluster && !cap) {
     for (auto& [n, v] : blocks) v.clear();
     for (uint64_t p = first_cluster; p < s1;) {
       El c;
@@ -475,7 +479,7 @@ struct MBuf {
   uint64_t u(size_t at, int n) const { return at + n <= b.size() ? be(b.data() + at, n) : 0; }
 };
 
-bool read_mp4(File& f, std::vector<Track>& out, ReadStats* stats, bool with_text, int text_number) {
+bool read_mp4(File& f, std::vector<Track>& out, ReadStats* stats, bool with_text, int text_number, size_t cap = 0) {
   uint64_t movie_scale = 1000;
   Box moov{};
   bool have = false;
@@ -556,6 +560,7 @@ bool read_mp4(File& f, std::vector<Track>& out, ReadStats* stats, bool with_text
       }
     }
     for (size_t i = 0; i < times.size() && i < sizes.size() && i < offs.size() && tr.cues.size() < kMaxLines; ++i) {
+      if (cap && (tr.number != text_number || tr.cues.size() >= cap)) break;  // (first_words)
       if (sizes[i] < 3) continue;  // (an empty sample: the gap between two lines)
       if (!with_text || (text_number >= 0 && tr.number != text_number)) {  // (a sample with text is a line: its time and length are in the table)
         subsync::Cue c;
@@ -595,6 +600,33 @@ bool read_tracks(const std::string& path, std::vector<Track>& out, ReadStats* st
   else { ok = read_mp4(f, out, stats, with_text, text_number); if (stats) stats->from_index = ok; }
   if (stats) { stats->bytes_read = f.bytes_read(); stats->file_size = f.size(); }
   return ok;
+}
+
+std::string first_words(const std::string& path, int text_number, size_t lines) {
+  if (text_number < 0 || lines == 0) return {};
+  File f(path);
+  if (!f.ok()) return {};
+  uint8_t magic[8] = {};
+  if (!f.read(0, std::min<uint64_t>(8, f.size()), magic)) return {};
+  std::vector<Track> out;
+  if (be(magic, 4) == 0x1A45DFA3) read_mkv(f, out, nullptr, true, text_number, lines);
+  else read_mp4(f, out, nullptr, true, text_number, lines);
+  std::string words;
+  for (const Track& t : out)
+    if (t.number == text_number && t.is_text)
+      for (const auto& c : t.cues) {
+        if (c.text.empty()) continue;
+        std::string line = c.text;
+        // (an ASS block: "ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text")
+        if (t.codec.find("ASS") != std::string::npos || t.codec.find("SSA") != std::string::npos) {
+          size_t p = 0;
+          for (int k = 0; k < 8 && p != std::string::npos; ++k) p = line.find(',', p ? p + 1 : 0);
+          if (p != std::string::npos) line = line.substr(p + 1);
+        }
+        words += line;
+        words += '\n';
+      }
+  return words;
 }
 
 subsync::Subtitle as_subtitle(const Track& t) {

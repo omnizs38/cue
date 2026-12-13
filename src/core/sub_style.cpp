@@ -84,7 +84,7 @@ std::vector<PropSet> sub_style_props(const SubStyle& st, SubKind kind, double ty
     add({"sub-outline-size", "sub-border-size"}, "0");
     add({"sub-outline-color", "sub-border-color"}, rgba(0, 0, 0, 0));
     add({"sub-shadow-color"}, rgba(0, 0, 0, bg));
-    add({"sub-shadow-offset"},scale==1.0?"4":f(4*scale));
+    add({"sub-shadow-offset"}, f(kSubBoxPad * scale));
   } else {
     // Transparent background: the outline is the user's call, from none to thick.
     add({"sub-border-style"}, "outline-and-shadow");

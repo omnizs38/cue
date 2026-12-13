@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "../core/corner_mask.h"
+
 namespace {
 constexpr UINT_PTR kTimer = 1;
 constexpr UINT kVsync = WM_APP + 7;
@@ -139,6 +141,7 @@ void Overlay::present() {
   view_->render(canvas_, now());
   if (canvas_.w != bw || canvas_.h != bh) return;
   std::memcpy(surface_.bits(), canvas_.px.data(), canvas_.px.size() * 4);
+  round_corners(surface_.bits(), bw, bh, radius_);
   RECT wr;
   GetWindowRect(wnd_, &wr);
   POINT dst{wr.left, wr.top}, src{0, 0};

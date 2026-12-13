@@ -2,7 +2,7 @@
 
 A small read-only monitor for Cue on Windows. It never touches Cue, its settings or its files.
 
-Every 2 seconds it samples each `Cue.exe` (the player and its preview helper):
+Every 2 seconds it samples each `Cue.exe` (the player and its helpers), and a test build of it named `Cue-<something>.exe` (`Cue-1.5-teste-13.exe`):
 
 - memory: private bytes, working set
 - handles, GDI and USER objects, and threads

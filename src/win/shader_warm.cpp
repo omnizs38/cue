@@ -157,6 +157,15 @@ struct Warm {
     hold(0.15, kMostStep, [&] { return drew("Cue snap"); });
     opts("cloud_alpha=0.8,cloud_x=0.5,cloud_y=0.5,cloud_rx=0.3,cloud_ry=0.3,cloud_sx=1,cloud_sy=1,cue_on=0,cue_ir=-1");
     hold(0.15, kMostStep, [&] { return drew("Cue cloud"); });
+    // (1.5) the film's picture adjusted ("imagem"): a light other than the file's is one line more
+    // in the engine's main pass, the detail a pass of its own; both made here, so the first touch
+    // of a slider never waits for them
+    m.set("gamma", "10");
+    m.set("contrast", "9");
+    opts(std::string(plain) + ",sharp=0.5");
+    hold(0.15, kMostStep, [&] { return drew("Cue picture detail"); });
+    m.set("gamma", "0");
+    m.set("contrast", "0");
     opts(plain);
     // larger and smaller than the window, in small steps: the engine's scaling shaders change
     // with the size (how many of the film's pixels it reads for each one it draws). A film is
@@ -349,6 +358,10 @@ int shader_warm_main(const std::vector<std::string>& args) {
   o("force-window", "yes");
   o("keep-open", "always");
   o("osc", "no");
+  // (1.5, security) a file opened on its own (no one chose it) is read alone: nothing it points to
+  // (a playlist's entries, another file, a network address) is opened. mpv's manual advises this
+  // for files scanned automatically, as thumbnails are
+  o("access-references", "no");
   o("load-scripts", "no");
   o("load-stats-overlay", "no");
   o("load-console", "no");

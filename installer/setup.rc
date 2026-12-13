@@ -20,6 +20,7 @@ BEGIN
       VALUE "OriginalFilename", "Cue-Setup.exe"
       VALUE "FileVersion", CUE_VERSION
       VALUE "ProductVersion", CUE_VERSION
+      VALUE "LegalCopyright", CUE_LEGAL_COPYRIGHT
     END
     BLOCK "040904B0"
     BEGIN
@@ -30,6 +31,7 @@ BEGIN
       VALUE "OriginalFilename", "Cue-Setup.exe"
       VALUE "FileVersion", CUE_VERSION
       VALUE "ProductVersion", CUE_VERSION
+      VALUE "LegalCopyright", CUE_LEGAL_COPYRIGHT
     END
     BLOCK "0C0A04B0"
     BEGIN
@@ -40,6 +42,7 @@ BEGIN
       VALUE "OriginalFilename", "Cue-Setup.exe"
       VALUE "FileVersion", CUE_VERSION
       VALUE "ProductVersion", CUE_VERSION
+      VALUE "LegalCopyright", CUE_LEGAL_COPYRIGHT
     END
     BLOCK "040C04B0"
     BEGIN
@@ -50,6 +53,7 @@ BEGIN
       VALUE "OriginalFilename", "Cue-Setup.exe"
       VALUE "FileVersion", CUE_VERSION
       VALUE "ProductVersion", CUE_VERSION
+      VALUE "LegalCopyright", CUE_LEGAL_COPYRIGHT
     END
     BLOCK "080404B0"
     BEGIN
@@ -60,6 +64,7 @@ BEGIN
       VALUE "OriginalFilename", "Cue-Setup.exe"
       VALUE "FileVersion", CUE_VERSION
       VALUE "ProductVersion", CUE_VERSION
+      VALUE "LegalCopyright", CUE_LEGAL_COPYRIGHT
     END
     BLOCK "041904B0"
     BEGIN
@@ -68,6 +73,7 @@ BEGIN
       VALUE "ProductName", CUE_PRODUCT_NAME
       VALUE "FileVersion", CUE_VERSION
       VALUE "ProductVersion", CUE_VERSION
+      VALUE "LegalCopyright", CUE_LEGAL_COPYRIGHT
     END
     BLOCK "040704B0"
     BEGIN
@@ -76,6 +82,7 @@ BEGIN
       VALUE "ProductName", CUE_PRODUCT_NAME
       VALUE "FileVersion", CUE_VERSION
       VALUE "ProductVersion", CUE_VERSION
+      VALUE "LegalCopyright", CUE_LEGAL_COPYRIGHT
     END
     BLOCK "041104B0"
     BEGIN
@@ -84,6 +91,7 @@ BEGIN
       VALUE "ProductName", CUE_PRODUCT_NAME
       VALUE "FileVersion", CUE_VERSION
       VALUE "ProductVersion", CUE_VERSION
+      VALUE "LegalCopyright", CUE_LEGAL_COPYRIGHT
     END
   END
   BLOCK "VarFileInfo"

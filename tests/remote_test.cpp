@@ -6,7 +6,12 @@
 #include "../src/core/store.h"
 #include <filesystem>
 #include "../src/core/secret_store.h"
+#include <algorithm>
 #include <cassert>
+#include <regex>
+#include <set>
+#include "../src/core/i18n.h"
+#include "../src/core/strings.h"
 #include <fstream>
 #include <sstream>
 #include <cstdio>
@@ -105,6 +110,25 @@ static void file_checks() {
   assert(episode_of("serie capitulo 7.mp4", s, e) && e == 7);
   assert(!episode_of("the end 2.mp4", s, e));
   assert(!episode_of("movie.mkv", s, e));
+  // (1.5, 8/12) a screen's shape is not an episode: Biel's "video-feed-4x5-teste" was S04E05, and
+  // a folder of a post's formats played on by itself; "1x01" and "4x05" still are episodes
+  for (const char* n : {"video-feed-4x5-teste.mp4", "story-9x16.mp4", "post 1x1.mp4", "banner_16x9.mov", "reel 9x16 final.mp4", "ultrawide 21x9.mkv"})
+    assert(!episode_of(n, s, e) && episode_label(n).empty());
+  assert(episode_of("Show 1x01.mkv", s, e) && s == 1 && e == 1);
+  assert(episode_of("Show 4x05.mkv", s, e) && s == 4 && e == 5);
+  assert(episode_of("Show 2x10.mkv", s, e) && s == 2 && e == 10);
+  // a lone "e" with a space is "and": "Parte 1 e 2" is not episode 2; "Show E02", "show.e3" are
+  assert(!episode_of("Parte 1 e 2.mp4", s, e) && !episode_of("Ato 1 e 2 (ao vivo).mkv", s, e));
+  assert(episode_of("Show E02.mkv", s, e) && e == 2 && episode_of("show.e3.mkv", s, e) && e == 3);
+  {
+    const std::vector<std::string> formats = {"post-1x1.mp4", "post-4x5.mp4", "post-9x16.mp4", "post-16x9.mp4"};
+    for (auto& f : formats) assert(next_in_series(f, formats).empty() && series_files(f, formats).size() == 1);
+    const std::vector<std::string> sizes = {"clip 1280x720.mp4", "clip 1920x1080.mp4", "clip 3840x2160.mp4"};
+    for (auto& f : sizes) assert(next_in_series(f, sizes).empty());
+    // a numbered series with a shape in its names still goes on: "aula 1 9x16", "aula 2 9x16"
+    const std::vector<std::string> lessons = {"aula 1 9x16.mp4", "aula 2 9x16.mp4", "aula 10 9x16.mp4"};
+    assert(next_in_series("aula 2 9x16.mp4", lessons) == "aula 10 9x16.mp4");
+  }
 
   std::vector<std::string> folder = {"Show.S01E10.mkv", "Show.S01E02.mkv", "Show.S01E01.mkv", "Show.S01E01.srt",
                                      "Show.S02E01.mkv", "notes.txt", "Show.S01E03.mkv"};
@@ -138,6 +162,20 @@ static void json_checks() {
   assert(json_parse(state_json(s), j));
   assert(j["t"].str() == "state" && j["view"].str() == "play" && j["file"].str() == "Fala \"aí\".mkv");
   assert(j["pos"].num() == 12.5 && j["sub"]["posDefault"].num() == 93 && j["next"].str() == "S01E04");
+  // (1.5, 8/12) the name shown: the film's as people say it, sent only when there is one
+  assert(j["name"].t == JVal::Null);
+  s.name = "Severance \xc2\xb7 S02E03";
+  assert(json_parse(state_json(s), j) && j["name"].str() == "Severance \xc2\xb7 S02E03" && j["file"].str() == "Fala \"aí\".mkv");
+  s.name.clear();
+  {
+    std::string t, sub;
+    card_words("Severance.S02E03.Who.Is.Alive.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX.mkv", t, sub);
+    assert(t == "Severance" && sub == "S02E03");
+    std::ifstream page("assets/remote/index.html", std::ios::binary), app("src/win/app_remote.cpp", std::ios::binary);
+    std::stringstream ps, as; ps << page.rdbuf(); as << app.rdbuf();
+    assert(ps.str().find("$('file').textContent = song ? S.title : (S.name || stem(S.file));") != std::string::npos);
+    assert(as.str().find("remote::card_words(st.file, t, sub);") != std::string::npos && as.str().find("st.name = named;") != std::string::npos);
+  }
   // (a broken container's huge length stays bounded and valid for the page)
   s.pos = 1e300; s.dur = 1e300;
   assert(json_parse(state_json(s), j) && j["pos"].num() == 1e9 && j["dur"].num() == 1e9);
@@ -181,9 +219,67 @@ static void json_checks() {
   assert(parse_command("{\"c\":\"prev\"}", c) && c.c == "prev" && !c.has_v);  // since 1.4: the PC picks the file
   assert(parse_command("{\"c\":\"open\",\"path\":\"C:\\\\a.mkv\"}", c) && c.path == "C:\\a.mkv" && !c.has_v);
   assert(!parse_command("{\"v\":1}", c) && !parse_command("nope", c) && !parse_command("[1]", c));
+  // (1.5, 7/12) the PC's switches and the window's full screen, always said
+  assert(json_parse(state_json(s), j) && j["even"].t == JVal::Bool && !j["even"].boolean() && j["autoplay"].boolean() && !j["fs"].boolean());
+  s.even_volume = true; s.auto_next = false; s.fullscreen = true;
+  assert(json_parse(state_json(s), j) && j["even"].boolean() && !j["autoplay"].boolean() && j["fs"].boolean());
+  // the online page: only for a film that can look; [label, word, chosen], cut at 80 bytes, 40 at most
+  assert(j["online"].t == JVal::Null);
+  s.online_available = true; s.online_auto = true; s.online_state = 2;
+  s.online = {{"WEB \xc2\xb7 1080p", "seu arquivo", true}, {"Blu-ray \xc2\xb7 720p", "", false}};
+  assert(json_parse(state_json(s), j) && j["online"]["av"].boolean() && j["online"]["auto"].boolean() && j["online"]["st"].num() == 2);
+  assert(j["online"]["v"].a.size() == 2 && j["online"]["v"].a[0].a[0].str() == "WEB \xc2\xb7 1080p" && j["online"]["v"].a[0].a[1].str() == "seu arquivo");
+  assert(j["online"]["v"].a[0].a[2].boolean() && !j["online"]["v"].a[1].a[2].boolean() && j["online"]["v"].a[1].a[1].str().empty());
+  s.online_state = 99; s.online.assign(50, {std::string(70, 'a') + "\xc3\xa7\xc3\xa7\xc3\xa7\xc3\xa7\xc3\xa7\xc3\xa7", "", false});
+  assert(json_parse(state_json(s), j) && j["online"]["st"].num() == 6 && j["online"]["v"].a.size() == kMaxOnlineRows);
+  {
+    const std::string l = j["online"]["v"].a[0].a[0].str();  // (never half a character: 70 + 4 whole "ç" and "…")
+    assert(l == std::string(70, 'a') + "\xc3\xa7\xc3\xa7\xc3\xa7\xc3\xa7\xc3\xa7\xe2\x80\xa6" && l == cut_text(s.online[0].label, 80));
+  }
+  assert(cut_text("curto", 80) == "curto");
+  s.online_available = false; s.online.clear();
+  assert(json_parse(state_json(s), j) && j["online"].t == JVal::Null);
+  // their commands: a switch is 0 or 1; a version by its place and its label; a look is asked, never a number
+  for (const char* k : {"fs", "even", "autoplay", "online-auto"}) {
+    assert(parse_command(std::string("{\"c\":\"") + k + "\",\"v\":1}", c) && c.c == k && c.v == 1);
+    assert(parse_command(std::string("{\"c\":\"") + k + "\",\"v\":0}", c) && c.v == 0);
+    assert(!parse_command(std::string("{\"c\":\"") + k + "\",\"v\":2}", c) && !parse_command(std::string("{\"c\":\"") + k + "\"}", c));
+  }
+  assert(parse_command("{\"c\":\"online-pick\",\"v\":3,\"label\":\"WEB \xc2\xb7 1080p\"}", c) && c.v == 3 && c.label == "WEB \xc2\xb7 1080p");
+  assert(!parse_command("{\"c\":\"online-pick\",\"v\":3}", c));                      // (no label: no pick)
+  assert(!parse_command("{\"c\":\"online-pick\",\"v\":1.5,\"label\":\"a\"}", c));
+  assert(!parse_command("{\"c\":\"online-pick\",\"v\":-1,\"label\":\"a\"}", c));
+  assert(!parse_command("{\"c\":\"online-pick\",\"v\":40,\"label\":\"a\"}", c));
+  assert(!parse_command("{\"c\":\"online-pick\",\"v\":0,\"label\":\"" + std::string(257, 'a') + "\"}", c));
+  assert(parse_command("{\"c\":\"online-search\",\"v\":1}", c) && !parse_command("{\"c\":\"online-search\",\"v\":0}", c));
   std::vector<Entry> es = {{"pasta", "C:\\p", true, false, false, 0, 0}, {"a.mkv", "C:\\p\\a.mkv", false, false, false, 30, 60}};
   assert(json_parse(listing_json("vídeos", "C:\\p", "", es), j));
   assert(j["items"].a.size() == 2 && j["items"].a[0]["dir"].boolean() && j["items"].a[1]["dur"].num() == 60);
+}
+
+// (1.5, 7/12) every word the phone's page names is one it is sent (remote::page_word), and one the
+// catalog has: a word left out shows on the phone as its key ("remote.switch_off")
+static void page_word_checks() {
+  std::ifstream f("assets/remote/index.html", std::ios::binary);
+  std::stringstream ss; ss << f.rdbuf();
+  const std::string page = ss.str();
+  assert(page.size() > 10000);
+  std::set<std::string> keys;
+  const std::regex quoted("'((?:remote|queue|player|online|audio|more|tip|number)\\.[a-z0-9_]+)'");
+  for (auto it = std::sregex_iterator(page.begin(), page.end(), quoted); it != std::sregex_iterator(); ++it) keys.insert((*it)[1]);
+  std::set<std::string> catalog;
+  for (int i = 0; i < str::kCount; ++i) catalog.insert(i18n::key_name((str::Id)i));
+  for (const auto& k : {"online.credit", "online.searching", "audio.even_volume", "more.auto_next", "tip.fullscreen", "remote.switch_off"})
+    assert(keys.count(k));
+  for (const auto& k : keys) {
+    if (k.back() == '_') {  // a key's start, its end chosen as the page goes ('player.skip_' + kind)
+      assert(page_word(k) && std::any_of(catalog.begin(), catalog.end(), [&](const std::string& c) { return c.rfind(k, 0) == 0; }));
+      continue;
+    }
+    if (!page_word(k) || !catalog.count(k)) std::fprintf(stderr, "the page's word %s: %s\n", k.c_str(), page_word(k) ? "not in the catalog" : "not sent");
+    assert(page_word(k) && catalog.count(k));
+  }
+  assert(!page_word("account.password") && !page_word("remote") && !page_word("tip.fullscreen.x"));
 }
 
 static void store_checks() {
@@ -295,6 +391,7 @@ int main() {
   file_checks();
   json_checks();
   sound_checks();
+  page_word_checks();
   store_checks();
   std::puts("remote checks passed");
 }

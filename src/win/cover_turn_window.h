@@ -33,7 +33,6 @@ class CoverTurnWindow {
   // picture is on screen (at most ~0.1 s); false when no window could be made.
   bool begin(HINSTANCE inst, HWND owner, const RECT& cover, const RECT& clip, std::shared_ptr<const CoverArt> from);
   void set_to(std::shared_ptr<const CoverArt> to);  // the next song's cover, when read
-  void go();                                       // the next song has started: it may turn in
   void tilt(double rx, double ry, double k);       // the cover's lean under the pointer (radians)
   // the turn landed and the engine shows the next song: the window's shadow fades out (the engine's
   // fades in, from shadow()); then finish(): the cover fades and the window goes

@@ -1,11 +1,12 @@
 #include "queue_view.h"
 #include "../core/i18n.h"
 #include "../core/remote_proto.h"
+#include "../core/same_names.h"
 #include <algorithm>
 #include <cctype>
 
 namespace {
-constexpr int kAdd=-2,kFolder=-3,kClear=-4,kClose=-5,kScrollbar=-6;
+constexpr int kAdd=-2,kFolder=-3,kClear=-4,kClose=-5,kScrollbar=-6,kAuto=-7;
 int slot_of(int control) { return -control-2; }  // footer/header controls -> hover slot 0..3
 // A pixel-dotted outline: the empty place a lifted row will land in.
 // (s is a whole pixel count: a list drawn under 1x, a short window at 100%, still steps 1 px;
@@ -18,6 +19,11 @@ void dotted(Canvas& c,const Rect& r,int s,Rgb colour,double alpha) {
 }
 }
 
+// a file name without its extension, for comparing rows
+static std::string fold_name(const std::string& name) {
+  const std::string e=same_names::extension(name);
+  return e.empty()?name:name.substr(0,name.size()-e.size()-1);
+}
 std::string QueueView::display_name(const std::string& name) {
   // The extension is noise in a list of media; the file information panel still shows it.
   size_t dot=name.find_last_of('.');
@@ -65,6 +71,13 @@ std::string QueueView::plain_title(std::string title) {
     if(!drop)break;
     std::string rest=title.substr(0,at);
     while(!rest.empty()&&rest.back()==' ')rest.pop_back();
+    // (1.5, 10/12) the dash that stood before the label goes with it: "Crimson - (320 Kbps)" read
+    // "Crimson -" in the card's list (a " - ", " – " or " — " left at the end)
+    for(const char* dash:{" -"," \xe2\x80\x93"," \xe2\x80\x94"}) {
+      const size_t n=std::char_traits<char>::length(dash);
+      if(rest.size()>n&&rest.compare(rest.size()-n,n,dash)==0) {rest.resize(rest.size()-n);break;}
+    }
+    while(!rest.empty()&&rest.back()==' ')rest.pop_back();
     if(rest.empty())break;  // a title that is only a label stays as it is
     title=rest;
   }
@@ -96,6 +109,7 @@ Rect QueueView::add_row() const {
   int y=viewport_.y+(int)std::lround(items_.size()*row_h()-scroll_.x);
   return {viewport_.x,y,viewport_.w-(int)(7*s_),row_h()-(int)(2*s_)};
 }
+bool QueueView::listed() const { return std::any_of(items_.begin(),items_.end(),[](const auto& i){return !i.entry.folder;}); }
 void QueueView::sync(const std::vector<QueueEntry>& entries,uint64_t revision) {
   if(revision==revision_)return;
   int prior_focus=index(focus_);
@@ -141,8 +155,16 @@ void QueueView::sync(const std::vector<QueueEntry>& entries,uint64_t revision) {
     }
     item.entry=entry; updated.push_back(std::move(item));
   }
+  {
+    // two files that differ only in their extension: each row says its own (1.5, 11/12)
+    std::vector<std::string> names,files;
+    for(auto& item:updated) {item.twin.clear();names.push_back(fold_name(item.entry.name));files.push_back(item.entry.name);}
+    std::vector<std::string> marked=names;
+    same_names::mark(marked,files);
+    for(size_t i=0;i<updated.size();++i)if(marked[i]!=names[i])updated[i].twin=marked[i].substr(names[i].size());
+  }
   items_=std::move(updated); revision_=revision;
-  if(items_.empty()&&control_==kClear)control_=kAdd;
+  if(!listed()&&control_==kClear)control_=kAdd;
   if(index(focus_)<0)focus_=items_.empty()?0:items_[std::clamp(prior_focus,0,(int)items_.size()-1)].entry.id;
   std::erase_if(pictures_,[&](const auto& p){return index(p.id)<0;});
   std::erase_if(failed_,[&](uint32_t id){return index(id)<0;});
@@ -184,6 +206,12 @@ void QueueView::opened() {
   if(int i=index(focus_);i>=0) scroll_.target=std::clamp((i-1.0)*row_h(),0.,max_scroll());  // (a whole row, never a cut one)
   scroll_.snap(scroll_.target);scrollbar();
 }
+// (1.5, 13/12) the pointer left the window (or the list): no row stays lit under where it was.
+// Not while a row or the scrollbar is held (the drag keeps its own pointer)
+void QueueView::leave() {
+  if(held()||drag_id_)return;
+  mx_=my_=-1;
+}
 void QueueView::cancel() {
   pressed_=-1;pressed_id_=drag_id_=0;lift_=0;targets();
 }
@@ -205,10 +233,24 @@ void QueueView::scrollbar() {
   double height=std::min<double>(bar_.h,std::max(14*s_,(double)bar_.h*viewport_.h/(items_.size()*row_h())));
   thumb_={bar_.x,bar_.y+(bar_.h-height)*clamp01(scroll_.x/max_scroll()),bar_.w,height};
 }
+std::string QueueView::auto_word() const {
+  auto px=[&](double v){return (int)std::lround(v*s_);};
+  const std::string full=tr(str::more_auto_next);
+  const int wd=px(6)+text_w(full,s_)+px(6)+px(kSwitchW)+px(4);
+  // the header's words: its icon, the name, the count, then the switch and close
+  const int need=text_w(tr(str::queue_title),s_)+text_w(count_suffix(items_.size()),s_);
+  return need<=w_-px(28)-wd-px(44)?full:std::string(tr(str::more_auto_next_short));
+}
+
 Rect QueueView::button(int n) const {
   if(bare_&&(compact_||n==kClose))return {};  // beside the cover: no header (the song's words stand above)
   auto px=[&](double v){return (int)std::lround(v*s_);};
   if(n==kClose)return {w_-px(26),px(6),px(20),px(20)};
+  if(n==kAuto) {  // the word and the switch, left of close: one target
+    if(!autoplay_show_||bare_)return {};
+    const int wd=px(6)+text_w(auto_word(),s_)+px(6)+px(kSwitchW)+px(4);
+    return {w_-px(28)-wd,px(6),wd,px(20)};
+  }
   // Footer: adding happens at the end of the list, so its actions sit under the last row.
   const int y=h_-px(kFooter-4),height=px(20);
   const int clear_w=text_w(tr(str::queue_clear),s_)+px(10);
@@ -222,7 +264,7 @@ Rect QueueView::button(int n) const {
 }
 int QueueView::hit(int x,int y) const {
   if(x<0||y<0||x>=w_||y>=h_)return -1;
-  for(int b:{kAdd,kFolder,kClear,kClose})if((b!=kClear||!items_.empty())&&button(b).contains(x,y))return b;
+  for(int b:{kAdd,kFolder,kClear,kClose,kAuto})if((b!=kClear||listed())&&button(b).contains(x,y))return b;
   if(max_scroll()>0&&Rect{w_-12*s_,viewport_.y,10*s_,viewport_.h}.contains(x,y))return kScrollbar;
   if(viewport_.contains(x,y)&&add_row().contains(x,y))return kAdd;
   if(!viewport_.contains(x,y))return -1;
@@ -252,7 +294,7 @@ void QueueView::move(int x,int y) {
     scrollbar();return;
   }
   int from=index(pressed_id_);
-  if(from>=0&&down_x_<int(w_-30*s_)&&!drag_id_&&std::abs(x-down_x_)+std::abs(y-down_y_)>4*s_) {
+  if(from>=0&&!items_[from].entry.folder&&down_x_<int(w_-30*s_)&&!drag_id_&&std::abs(x-down_x_)+std::abs(y-down_y_)>4*s_) {
     drag_id_=pressed_id_; grab_=down_y_-viewport_.y+scroll_.x-items_[from].y.x;
     drop_=from;slot_.snap(from*row_h());lift_=hover_step(0,true,0);
   }
@@ -282,10 +324,12 @@ QueueView::Event QueueView::up(int x,int y) {
     switch(pressed_) {
       case kAdd:event.action=Action::Add;break;
       case kFolder:event.action=Action::Folder;break;
-      case kClear:if(!items_.empty())event.action=Action::Clear;break;
+      case kClear:if(listed())event.action=Action::Clear;break;
       case kClose:event.action=Action::Close;break;
+      case kAuto:event.action=Action::AutoPlay;autoplay_on_=!autoplay_on_;break;
       default:
-        if(pressed_>=0&&index(pressed_id_)==pressed_&&down_x_>=grip_w()*s_&&((x>=w_-30*s_)==(down_x_>=w_-30*s_)))
+        if(pressed_>=0&&index(pressed_id_)==pressed_&&items_[pressed_].entry.folder)event={Action::Play,pressed_id_};  // the folder's: only to play
+        else if(pressed_>=0&&index(pressed_id_)==pressed_&&down_x_>=grip_w()*s_&&((x>=w_-30*s_)==(down_x_>=w_-30*s_)))
           event={x>=w_-30*s_?Action::Remove:Action::Play,pressed_id_};
         break;
     }
@@ -300,22 +344,39 @@ void QueueView::wheel(double direction) {
 QueueView::Event QueueView::key(const std::string& key,bool shift,bool ctrl) {
   if(key=="esc"&&held()) {cancel();return {};}
   if(key=="esc"||key=="q")return {Action::Close};
+  // (1.5, 13/12) the row a key acts on is the one the person sees: the keyboard's focus once it is
+  // shown (arrows, Tab), otherwise the row under the pointer. Before, Delete took the hidden focus
+  // (the last row clicked, or the playing one) while another row was lit under the pointer, and a
+  // row lit after the pointer had left the window: a song nobody pointed at went away
+  // Enter keeps its old reach (the playing one when nothing is pointed at): playing is not losing
+  const bool row_key=(ctrl&&(key=="up"||key=="down"))||key=="delete"||(key=="enter"&&!control_);
+  if(row_key&&!keyboard_) {
+    int hot=hit(mx_,my_);
+    if(hot>=0)focus_=items_[hot].entry.id;
+    else if(key!="enter") {  // nothing pointed at: the first press only shows where the keyboard is
+      if(items_.empty())return {};
+      if(index(focus_)<0)focus_=items_.front().entry.id;
+      keyboard_=true;control_=0;ensure_visible();return {};
+    }
+  }
   int i=index(focus_);
+  if(i>=0&&items_[i].entry.folder&&(ctrl||key=="delete"))return {};  // the folder's rows stay as they are
   if(ctrl&&(key=="up"||key=="down")&&i>=0)return {Action::Move,focus_,std::clamp(i+(key=="up"?-1:1),0,(int)items_.size()-1)};
   if(key=="delete"&&i>=0)return {Action::Remove,focus_};
   if(key=="enter") {
     if(control_==kAdd)return {Action::Add};
     if(control_==kFolder)return {Action::Folder};
-    if(control_==kClear)return items_.empty()?Event{}:Event{Action::Clear};
+    if(control_==kClear)return listed()?Event{Action::Clear}:Event{};
     if(control_==kClose)return {Action::Close};
+    if(control_==kAuto) {autoplay_on_=!autoplay_on_;return {Action::AutoPlay};}
     if(i>=0)return {Action::Play,focus_};
   }
   if(key=="tab") {
     // Reading order: the list, then the footer, then close.
-    const int stops[]={0,kAdd,kFolder,kClear,kClose};
+    const int stops[]={0,kAdd,kFolder,kClear,kAuto,kClose};
     auto it=std::find(std::begin(stops),std::end(stops),control_);
     int position=keyboard_?(int)(it-std::begin(stops)):(shift?0:-1);
-    do {position=(position+(shift?4:1))%5;}while(items_.empty()&&(stops[position]==kClear||stops[position]==0));
+    do {position=(position+(shift?5:1))%6;}while((items_.empty()&&stops[position]==0)||(!listed()&&stops[position]==kClear)||(stops[position]==kAuto&&!autoplay_show_));
     control_=stops[position];keyboard_=true;
     if(!control_)ensure_visible();
     return {};
@@ -350,9 +411,13 @@ bool QueueView::tick(double dt) {
     if(dropping_&&!reduce_motion()) {drop_t_+=dt;changed=true;}
   }
   int hot=hit(mx_,my_);
-  for(int b:{kAdd,kFolder,kClear,kClose}) {
+  {  // the auto-play switch's knob
+    const double target=autoplay_on_?1:0,next=reduce_motion()||target==autoplay_k_?target:target>autoplay_k_?std::min(target,autoplay_k_+dt/.16):std::max(target,autoplay_k_-dt/.16);
+    changed|=next!=autoplay_k_;autoplay_k_=next;
+  }
+  for(int b:{kAdd,kFolder,kClear,kClose,kAuto}) {
     double& v=control_hover_[slot_of(b)];
-    bool on=!held()&&(keyboard_?control_==b:hot==b)&&(b!=kClear||!items_.empty());
+    bool on=!held()&&(keyboard_?control_==b:hot==b)&&(b!=kClear||listed());
     double next=hover_step(v,on,dt);changed|=next!=v;v=next;
   }
   if(drag_id_) {
@@ -460,7 +525,7 @@ void QueueView::draw_compact(Canvas& c,Item& item,int y,bool floating,bool pause
   if(!floating&&item.fresh>0)c.cornered(row,s,p.press,ease_out(item.fresh)*.8);
   if(entry.current)c.fill(0,y+6*s,2*s,row.h-12*s,p.fg);
   // the grip: two columns of three dots, quiet until the row is under the pointer
-  for(int gy=0;gy<3;++gy)for(int gx=0;gx<2;++gx)c.fill((3+gx*2)*s,y+(8+gy*3)*s,s,s,item.hover>0||floating?p.dim:p.faint,item.hover>0||floating?1.:.7);
+  if(!entry.folder)for(int gy=0;gy<3;++gy)for(int gx=0;gx<2;++gx)c.fill((3+gx*2)*s,y+(8+gy*3)*s,s,s,item.hover>0||floating?p.dim:p.faint,item.hover>0||floating?1.:.7);
   Rect image=cover_box(entry,y);
   draw_picture(c,entry,image,played);
   if(entry.current) {
@@ -469,13 +534,13 @@ void QueueView::draw_compact(Canvas& c,Item& item,int y,bool floating,bool pause
     int m=(int)(7*s);
     action_icon(c,paused?"pause":"play",{image.cx()-m/2,image.cy()-m/2,m,m},s,p.fg);
   }
-  const bool remove=!floating&&(item.hover>0||keyboard_);
+  const bool remove=!floating&&!entry.folder&&(item.hover>0||keyboard_);
   const int tx=image.r()+(int)(7*s);
   const int end=row.r()-(int)((remove?24:6)*s);
   const int available=std::max(0,end-tx);
   std::string title,artist;
   split_artist_title(display_name(entry.name),title,artist);
-  title=plain_title(title);
+  title=plain_title(title)+item.twin;
   Rgb name_ink=played&&!entry.current&&!floating?p.dim:p.fg;  // names white (the ones already played, grey)
   const int ty=y+(int)std::lround(5*s);
   std::string t=fit_end(title,available,s);
@@ -489,12 +554,16 @@ void QueueView::draw_compact(Canvas& c,Item& item,int y,bool floating,bool pause
     c.bitmap(bmp("x-small"),x.cx()-2*s,x.cy()-2*s,s,p.dim,keyboard_&&item.hover<=0?1.:ease_out(item.hover));
   }
 }
+bool QueueView::is_next(const QueueEntry& entry,int position,int current) const {
+  if(next_id_>=0)return !entry.current&&next_id_!=0&&entry.id==(uint32_t)next_id_;
+  return current>=0&&position==current+1;
+}
 void QueueView::draw_item(Canvas& c,Item& item,int y,bool floating,bool paused,int current) {
   if(compact_) {draw_compact(c,item,y,floating,paused,current);return;}
   const auto& p=P();const auto& entry=item.entry;double s=s_;
   const int position=index(entry.id);
   const bool played=current>=0&&position>=0&&position<current;
-  const bool next=current>=0&&position==current+1;
+  const bool next=is_next(entry,position,current);
   Rect row{0,y,c.w-7*s,row_h()-2*s};
   if(floating) {
     c.cornered(row,s,p.press);
@@ -506,12 +575,12 @@ void QueueView::draw_item(Canvas& c,Item& item,int y,bool floating,bool paused,i
   if(!floating&&item.fresh>0)c.cornered(row,s,p.press,ease_out(item.fresh)*.8);
   if(entry.current)c.fill(0,y+9*s,2*s,row.h-18*s,p.fg);
   // A quiet grip becomes bright on hover, without adding an always-visible toolbar.
-  for(int gy=0;gy<3;++gy)for(int gx=0;gx<2;++gx)c.fill((7+gx*3)*s,y+(17+gy*3)*s,s,s,item.hover>0||floating?p.dim:p.faint);
+  if(!entry.folder)for(int gy=0;gy<3;++gy)for(int gx=0;gx<2;++gx)c.fill((7+gx*3)*s,y+(17+gy*3)*s,s,s,item.hover>0||floating?p.dim:p.faint);
   // Music shows its cover square, like an album's track list; in a list of only music the
   // titles move in next to it, otherwise they keep the column the films use.
   draw_picture(c,entry,cover_box(entry,y),played);
   // the remove button's room only on the row that shows it: at rest a name runs to the edge
-  const bool shows_remove=!floating&&(item.hover>0||keyboard_);
+  const bool shows_remove=!floating&&!entry.folder&&(item.hover>0||keyboard_);
   int tx=(album_?62:!entry.audio&&narrow()?72:88)*s,available=std::max(0,(int)(c.w-tx-(shows_remove?34:12)*s));
   Rgb name_ink=played&&!entry.current&&!floating?p.dim:p.fg;  // names white (the ones already played, grey)
   std::string name,sub;
@@ -521,6 +590,7 @@ void QueueView::draw_item(Canvas& c,Item& item,int y,bool floating,bool paused,i
     // a music video, "Artist - Title": the title above, who on the grey line (as a song's row reads)
     if(sub.empty()) {std::string t,a;split_artist_title(name,t,a);if(!a.empty()) {name=t;sub=a;}}
   }
+  name+=item.twin;
   std::string caption=entry.current?tr(str::queue_playing):next?tr(str::queue_up_next)
                      :items_.size()>1&&position>=0?std::to_string(position+1)+" / "+std::to_string(items_.size()):"";
   if(!sub.empty())caption=caption.empty()?sub:sub+" \xc2\xb7 "+caption;  // "S01E03 · playing", as the home says it
@@ -544,7 +614,7 @@ void QueueView::draw_item(Canvas& c,Item& item,int y,bool floating,bool paused,i
     for(size_t i=0;i<lines.size();++i)text(c,fit_end(lines[i],available,s),tx,y+(i?25:8)*s,s,name_ink,k);
   }
   Rect remove{c.w-29*s,y+10*s,20*s,24*s};
-  if(!floating&&(item.hover>0||keyboard_))c.bitmap(bmp("x-small"),remove.cx()-2*s,remove.cy()-2*s,s,p.dim,ease_out(item.hover));
+  if(shows_remove)c.bitmap(bmp("x-small"),remove.cx()-2*s,remove.cy()-2*s,s,p.dim,ease_out(item.hover));
 }
 // The list's last line: a dotted place with a plus, "add tracks / or drag them here"; while files
 // are dragged over the window it brightens, breathes and says "drop to add"
@@ -585,6 +655,7 @@ void QueueView::draw_footer(Canvas& c,bool rules) {
     Rect box=button(b);double h=ease_out(control_hover_[slot_of(b)]);
     double alpha=b==kClear&&items_.empty()?1-ease_out(empty_age_):1;
     if(b==kClear&&items_.empty()&&empty_age_>=1)continue;
+    if(b==kClear&&!items_.empty()&&!listed())continue;  // the folder's next is not a list to clear
     if(h>0)c.cornered(box,s,p.hover,h*alpha);
     Rgb ink=mix(p.dim,p.fg,h);
     if(b==kClear) {text(c,tr(str::queue_clear),box.x+5*s,box.y+4*s,s,ink,alpha);continue;}
@@ -627,18 +698,29 @@ void QueueView::draw(Canvas& c,bool paused) {
       int from=index(drag_id_);
       if(from>=0)draw_item(list_,items_[from],my_-viewport_.y-(int)grab_,true,paused,current);
     }
-    // the list fades out at its foot when there is more under it
-    if(max_scroll()-scroll_.x>1) {
-      int fade=std::min(list_.h,(int)(18*s));
-      for(int y=list_.h-fade;y<list_.h;++y) {
-        double k=(y-(list_.h-fade))/(double)fade;
+    // the list fades out at its foot when there is more under it, and (1.5, Biel 10/12) at its top
+    // when rows went up past it: the same 18 art px, the same curve. Each grows with what is hidden
+    // on its side, up to its height, so it comes in as the list starts to move and goes as the list
+    // reaches its end (the foot's was all or nothing)
+    const int fade_full=std::min(list_.h/2,(int)(18*s));
+    auto fade_edge=[&](int fade,bool top) {
+      for(int i=0;i<fade;++i) {
+        const int y=top?i:list_.h-1-i;
+        const double k=1-(i+.5)/fade;  // 1 at the edge, 0 where the fade ends
+        const double a=1-k*k;
         uint32_t* row=&list_.px[(size_t)y*list_.w];
+        // (1.5, 12/12) the same rounding, once for each of the 256 values a channel can have: four
+        // lround a pixel were a third of the list's drawing at 4K (tools/benchmark_music_list.cpp)
+        uint32_t lut[256];
+        for(int v=0;v<256;++v)lut[v]=(uint32_t)std::lround(v*a);
         for(int x=0;x<list_.w;++x) {
-          uint32_t v=row[x];double a=1-k*k;
-          row[x]=(uint32_t)std::lround(((v>>24)&255)*a)<<24|(uint32_t)std::lround(((v>>16)&255)*a)<<16|(uint32_t)std::lround(((v>>8)&255)*a)<<8|(uint32_t)std::lround((v&255)*a);
+          uint32_t v=row[x];
+          row[x]=lut[(v>>24)&255]<<24|lut[(v>>16)&255]<<16|lut[(v>>8)&255]<<8|lut[v&255];
         }
       }
-    }
+    };
+    if(const int below=(int)std::floor(max_scroll()-scroll_.x);below>=1)fade_edge(std::min(fade_full,below),false);
+    if(const int above=(int)std::floor(scroll_.x);above>=1)fade_edge(std::min(fade_full,above),true);
     c.blit(list_,viewport_.x,viewport_.y);
     if(!compact_)draw_footer(c,false);
     for(auto& picture:pictures_) {if(!picture.drawn&&picture.scaled.w)picture.scaled=Canvas{};picture.drawn=false;}
@@ -647,7 +729,8 @@ void QueueView::draw(Canvas& c,bool paused) {
   }
   // header
   action_icon(c,"queue",{10*s,10*s,12*s,12*s},s,p.dim);
-  std::string title=fit_end(tr(str::queue_title),w_-94*s,s);
+  Rect auto_box=button(kAuto);
+  std::string title=fit_end(tr(str::queue_title),(auto_box.w>0?auto_box.x-(int)std::lround(44*s):w_-(int)std::lround(94*s)),s);
   text(c,title,30*s,10*s,s,p.fg);
   int count_x=30*s+text_w(title,s);
   double change=ease_out(count_age_);
@@ -657,6 +740,13 @@ void QueueView::draw(Canvas& c,bool paused) {
     Rect box=button(kClose);double h=ease_out(control_hover_[slot_of(kClose)]);
     if(h>0)c.cornered(box,s,p.hover,h);
     action_icon(c,"x-small",box,s,mix(p.dim,p.fg,h));
+  }
+  if(auto_box.w>0) {  // "auto-play" and its switch (a film's: what comes next, by itself or not)
+    double h=ease_out(control_hover_[slot_of(kAuto)]);
+    if(h>0)c.cornered(auto_box,s,p.hover,h);
+    const std::string word=auto_word();
+    text(c,word,auto_box.x+6*s,auto_box.y+4*s,s,mix(p.dim,p.fg,std::max(h,autoplay_k_*.6)));
+    draw_switch(c,auto_box.r()-(kSwitchW+4)*s,auto_box.y+(auto_box.h-kSwitchH*s)/2/s*s,s,autoplay_k_,autoplay_ink_,h,true);
   }
   c.fill(8*s,(kHeader-1)*s,w_-16*s,s,p.edge);
   draw_footer(c,true);

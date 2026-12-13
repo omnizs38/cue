@@ -170,7 +170,7 @@ int main() {
       assert(property(scaled,"sub-line-spacing")==property(base,"sub-line-spacing"));
       double pixels=property(scaled,"sub-font-size")*property(scaled,"sub-scale")*height/720.;
       assert(std::abs(pixels-size*ref_h/720.)<.05);
-      assert(std::abs(property(scaled,"sub-shadow-offset")*height/720.-4*ref_h/720.)<.05);
+      assert(std::abs(property(scaled,"sub-shadow-offset")*height/720.-kSubBoxPad*ref_h/720.)<.05);
       for(const auto& track:{SubKind::Ass,SubKind::Bitmap}) {
         auto authored=sub_style_props(st,track,subtitle_typography_scale(width,height));
         assert(property(authored,"sub-font-size")==size && property(authored,"sub-scale")==1);

@@ -36,7 +36,7 @@ struct CoverTurnWindow::State {
   std::shared_ptr<const CoverArt> from;
   std::mutex mu;
   std::shared_ptr<const CoverArt> to;  // (mu)
-  std::atomic<bool> go{false}, finish{false}, quit{false}, release{false};
+  std::atomic<bool> finish{false}, quit{false}, release{false};
   std::atomic<bool> edge{false}, landed{false}, done{false}, shadow_out{false};
   std::atomic<double> rx{0}, ry{0}, k{0}, shadow{0};
   double t0 = 0;
@@ -136,7 +136,6 @@ void CoverTurnWindow::set_to(std::shared_ptr<const CoverArt> to) {
   std::lock_guard<std::mutex> lock(st_->mu);
   st_->to = std::move(to);
 }
-void CoverTurnWindow::go() { if (st_) st_->go = true; }
 void CoverTurnWindow::tilt(double rx, double ry, double k) {
   if (!st_) return;
   st_->rx = rx; st_->ry = ry; st_->k = k;

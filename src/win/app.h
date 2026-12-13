@@ -16,10 +16,12 @@
 #include <string>
 #include <vector>
 
+#include "../core/clock_watch.h"
 #include "../core/store.h"
 #include "../core/glide_clock.h"
 #include "../core/light_flow.h"
 #include "../core/playback_warmup.h"
+#include "../core/file_info_ask.h"
 #include "../core/preview_session.h"
 #include "../core/preview_dispatch.h"
 #include "../core/preview_timeline.h"
@@ -43,6 +45,9 @@
 #include "../core/async_worker.h"
 #include "../core/seek_dispatch.h"
 #include "../core/seek_fade.h"
+#include "../core/seek_clock.h"
+#include "../core/usage_line.h"
+#include "../core/strings.h"
 #include "cover_turn_window.h"
 #include "mpv.h"
 #include "thumbhost.h"
@@ -57,6 +62,7 @@
 #include "media_controls.h"
 #include "sound_parts.h"
 #include "sub_sync.h"
+#include "sub_online.h"
 #include "../ui/music_light.h"
 #include "remote_scene.h"
 #include "taskbar_buttons.h"
@@ -67,6 +73,10 @@
 // together. crashing: from the crash handler (never waits on the lock).
 void cue_log_open(const std::filesystem::path& dir);
 void cue_log_flush(bool crashing = false);
+// (1.5, QA) which .exe this is, for the log: "Cue.exe in Cue, github edition" (no path, no name)
+std::string cue_exe_where();
+// a line written at once by a Cue that is not the one running (a second start)
+void cue_log_line(const std::string& msg);
 
 // a song, by its name; an .ogg only when its first pages hold no film (see app.cpp). Never reads
 // the disk on the caller's thread: until a worker has looked (waiting wait_ms at most), the name
@@ -81,8 +91,8 @@ class App {
   static void engine_waited(const char* what, const char* name, double ms);  // (19h: Mpv's synchronous calls, timed)
  private:
   enum class Mode { Home, Play };
-  enum : UINT { WM_APP_MPV = WM_APP + 1, WM_APP_ENGINE = WM_APP + 2, WM_APP_RECENTS = WM_APP + 3, WM_APP_THUMB = WM_APP + 4, WM_APP_MOUSE = WM_APP + 5, WM_APP_OPEN_FILES = WM_APP + 6, WM_APP_LEFT_DOWN = WM_APP + 7, WM_APP_LEFT_UP = WM_APP + 8, WM_APP_RIGHT_UP = WM_APP + 9, WM_APP_VSYNC = WM_APP + 10, WM_APP_UPDATE = WM_APP + 11, WM_APP_REMOTE = WM_APP + 12, WM_APP_QUEUE_CANCEL = WM_APP + 13, WM_APP_WHEEL = WM_APP + 14, WM_APP_MEDIA_BUTTON = WM_APP + 15, WM_APP_HOME_THUMB = WM_APP + 16, WM_APP_SOUND_PARTS = WM_APP + 17, WM_APP_DISK_CHECK = WM_APP + 18, WM_APP_LAN = WM_APP + 19, WM_APP_OGG_KIND = WM_APP + 20, WM_APP_FILE_KINDS = WM_APP + 21, WM_APP_SUB_SYNC = WM_APP + 22, WM_APP_HOME_FOLDER = WM_APP + 23 };
-  enum : UINT_PTR { T_ANIM = 1, T_POLL = 2, T_WAKE = 3, T_SAVE = 4, T_THUMB = 5, T_PERSIST = 6, T_GEOM = 7, T_PREVIEW = 8, T_FINE = 9, T_MAINTENANCE = 10, T_REMOTE = 11, T_REMOTE_START = 12, T_NEXT = 13, T_NEWS = 14, T_FOLDER = 15, T_QUEUE = 16, T_VOLUME = 17, T_REMOTE_PATH = 18, T_SEEK_FADE = 19, T_HOME_SHOT = 20, T_HELPER_REST = 21, T_LIST_HOLD = 22, T_PRELOAD = 23, T_SKIP_DIP = 24, T_SHAPE_WAIT = 25, T_SHELL_BATCH = 26, T_AUDIO_DEVICE = 27, T_MEMORY_BACK = 28, T_SUB_SYNC = 29, T_HOME_FOLDER = 30, T_WARM = 31, T_CLOSE_GAIN = 32 };
+  enum : UINT { WM_APP_MPV = WM_APP + 1, WM_APP_ENGINE = WM_APP + 2, WM_APP_RECENTS = WM_APP + 3, WM_APP_THUMB = WM_APP + 4, WM_APP_MOUSE = WM_APP + 5, WM_APP_OPEN_FILES = WM_APP + 6, WM_APP_LEFT_DOWN = WM_APP + 7, WM_APP_LEFT_UP = WM_APP + 8, WM_APP_RIGHT_UP = WM_APP + 9, WM_APP_VSYNC = WM_APP + 10, WM_APP_UPDATE = WM_APP + 11, WM_APP_REMOTE = WM_APP + 12, WM_APP_QUEUE_CANCEL = WM_APP + 13, WM_APP_WHEEL = WM_APP + 14, WM_APP_MEDIA_BUTTON = WM_APP + 15, WM_APP_HOME_THUMB = WM_APP + 16, WM_APP_SOUND_PARTS = WM_APP + 17, WM_APP_DISK_CHECK = WM_APP + 18, WM_APP_LAN = WM_APP + 19, WM_APP_OGG_KIND = WM_APP + 20, WM_APP_FILE_KINDS = WM_APP + 21, WM_APP_SUB_SYNC = WM_APP + 22, WM_APP_HOME_FOLDER = WM_APP + 23, WM_APP_ONLINE = WM_APP + 24 };
+  enum : UINT_PTR { T_ANIM = 1, T_POLL = 2, T_WAKE = 3, T_SAVE = 4, T_THUMB = 5, T_PERSIST = 6, T_GEOM = 7, T_PREVIEW = 8, T_FINE = 9, T_MAINTENANCE = 10, T_REMOTE = 11, T_REMOTE_START = 12, T_NEXT = 13, T_NEWS = 14, T_FOLDER = 15, T_QUEUE = 16, T_VOLUME = 17, T_REMOTE_PATH = 18, T_SEEK_FADE = 19, T_HOME_SHOT = 20, T_HELPER_REST = 21, T_LIST_HOLD = 22, T_PRELOAD = 23, T_SKIP_DIP = 24, T_SHAPE_WAIT = 25, T_SHELL_BATCH = 26, T_AUDIO_DEVICE = 27, T_MEMORY_BACK = 28, T_SUB_SYNC = 29, T_HOME_FOLDER = 30, T_WARM = 31, T_CLOSE_GAIN = 32, T_ONLINE = 33, T_ACCOUNT = 34, T_USAGE = 35, T_DPI = 36, T_ACCOUNT_SHOW = 37 };
 
   HINSTANCE inst_ = nullptr;
   HWND hwnd_ = nullptr, video_ = nullptr;
@@ -134,13 +144,24 @@ class App {
   std::vector<int64_t> pending_audio_known_;
   double last_time_ = 0;
   SeekDispatch seek_dispatch_;
+  // (1.5, measured for the person who asked: app_measure.cpp) each jump of this file, asked to picture up
+  SeekClock seek_clock_;
+  void seek_asked(SeekClock::Kind k);
+  void say_seeks();
+  str::Id open_failure_words(int engine_error) const;  // (1.5: why a file did not open, open_failure.h)
+  static bool network_path(const std::string& path);  // (1.5: a \\server path or a mapped network drive)
+  // (1.5) the exact frames while the timeline is dragged slowly: one at a time, the next sent once
+  // the engine has shown the last (an exact jump sent over another restarts its decoding, and a
+  // slow hand would then see nothing until it stops)
+  bool scrub_exact_busy_ = false;
+  double scrub_exact_at_ = 0, scrub_exact_next_ = -1;
+  void scrub_exact(double t);
   // After a seek the engine can still report the old time for a while (music rebuilds its picture
   // around the cover first): the bar keeps showing where it was sent until the engine agrees.
   double seek_hold_ = -1, seek_hold_until_ = 0;
   int open_failures_ = 0;
   bool taskbar_seen_play_ = false;  // queued files in a row that would not open (skipping stops after three)
   void hold_seek(double target);
-  bool cursor_autohide_ = true;
   POINT last_cursor_{-1, -1};
   bool anim_on_ = false;
   double last_tick_ = 0, home_paint_at_ = -1;
@@ -155,8 +176,29 @@ class App {
   bool sync_decided_ = false;  // this film's timing has been chosen (decide_window)
   std::string sync_sent_;      // the film's timing as last sent (file-local, reset per file)
   void send_sync();
+  // (1.5, a report from a 165 Hz notebook) a screen whose timing the engine reads wrong: the film
+  // ran ahead of its sound when timed by the display. Watched while it plays (core/clock_watch.h);
+  // once seen, that screen (its name and rate) times every film by the sound until Cue closes
+  ClockWatch clock_watch_;
+  std::set<std::string> untrusted_clocks_;
+  int desync_warns_ = 0;
+  // (1.5) the gap between the sound and the picture, asked for twice a second while the display
+  // times the film (ClockWatch::gap); the moment the last position came, to bring it to the answer's
+  bool av_asked_ = false;
+  double av_asked_at_ = -1, time_at_ = -1;
+  bool display_timed_steady() const;  // the engine's "desynchronisation" warnings for this file, timed by the display
+  std::string display_key() const;  // this window's screen: its device name and refresh rate
+  bool display_clock_trusted() const { return !untrusted_clocks_.count(display_key()); }
+  void display_clock_untrusted(const std::string& why);
   bool vsr_on_ = false;
   void apply_smooth();
+  void apply_framedrop();          // (1.5, 7/12: film_framedrop, device_tier.h)
+  std::string framedrop_sent_ = "vo";  // what the engine was told (its own default until then)
+  // (1.5) "volume equilibrado": the film's filter (even_volume_af) as the setting says, under the jumps' fade
+  void apply_even_volume();
+  bool even_wanted() const;  // on, and the video is long enough (never a clip)
+  bool even_af_ = false;  // the playing film has the filter
+  void flush_in_place();
   bool mini_player_ = false;
   bool mini_was_pinned_ = false;
   bool wing_sent_ = false;
@@ -207,7 +249,6 @@ class App {
   void mini_switch(bool entering);  // the mini player on or off, the window at its new size  // false: no pixels (Windows' animations off, another effect running)
   bool step_mini_fx(double t);
   void mini_still(const mpv_event* e);  // (the still layer's picture, from the engine)
-  bool keep_music_window_ = false;  // a song after a song: the window keeps the person's size
   WINDOWPLACEMENT mini_restore_{sizeof(WINDOWPLACEMENT)};
   void enter_mini();
   void exit_mini(bool animate);
@@ -249,7 +290,6 @@ class App {
   // WM_APP_ENGINE arrives (mpv_ok_), so nothing is shared while the worker writes.
   struct EngineCfg {
     int64_t wid = 0;
-    std::string slang, alang;
     double volume = 100;
     bool muted = false, log = false;
   } engine_cfg_;
@@ -259,7 +299,10 @@ class App {
   DeviceTier engine_device_, device_;
   // the shader warm-up (shader_warm.h, app_warm.cpp): asked once a session, at the home
   void sync_watch_drops();  // app_sync.cpp
-  double sync_drops0_ = -1, drops_ = 0, delayed_ = 0;
+  double sync_drops0_ = -1, drops_ = 0, delayed_ = 0, dec_drops_ = 0;
+  // the film's frames lost so far: dropped by the picture's side, shown late, skipped by the decoder
+  // (all three said by the engine as they change: App::on_property)
+  double lost_frames() const { return drops_ + delayed_ + dec_drops_; }
   void warm_shaders_check();
   void warm_shaders_stop(const char* why);
   void warm_watch_drops();
@@ -288,6 +331,8 @@ class App {
   void on_client_message(const mpv_event_client_message* m);
   void on_file_loaded();
   void refresh_file_info();
+  void ask_file_info();            // (1.5, 7/12: file_info_ask.h)
+  file_info_ask::Round info_round_;
   void configure_audio_mode();
   bool audio_only_ = false, waveform_active_ = false, waveform_fallback_ = false;
   // music with a cover: the engine's cover track, whether the cover look is on screen, whether
@@ -297,6 +342,7 @@ class App {
   void music_album_queue();
   void music_fit_window();
   const MediaQueue::Item* queue_following() const;
+  const MediaQueue::Item* queue_next_chosen() const;
   // shuffle (music): the deck of songs still to come this round, and the way back
   bool shuffle_on() const;
   void shuffle_reset();
@@ -304,6 +350,8 @@ class App {
   mutable ShuffleDeck shuffle_;
   bool hidden_ = false;   // covered by another app's full-screen window (or on another desktop)
   int hidden_poll_ = 0;
+  double peek_until_ = 0;  // a taskbar preview button was pressed: the peek shows Cue until then
+  static constexpr double kPeekHold = 4;
   bool covered() const;
   void set_hidden(bool h);
   bool hidden_now() const { return hidden_ || IsIconic(hwnd_); }
@@ -369,6 +417,7 @@ class App {
   bool ask_attributes(const std::vector<std::wstring>& paths, std::vector<DWORD>& attrs,
                       std::function<void(const std::vector<DWORD>&)> late, DWORD wait_ms = 150);
   static bool attribute_askers_busy();  // four or more still waiting on a disk
+  void kept_subs_for(const std::string& path);  // (1.5, 8/12) the subtitles Cue downloaded for it (sub_store.h)
   bool folder_kinds(const std::vector<std::string>& files, std::vector<char>& dirs, std::function<void(const std::vector<char>&)> then);
   // Explorer's hand-overs waiting: which are folders (asked once each), and an answer on its way
   std::unordered_map<std::wstring, char> launch_kinds_;
@@ -389,7 +438,7 @@ class App {
   std::shared_ptr<FileThumbnailJob> queue_thumb_job_;
   uint32_t queue_thumb_id_=0;
   bool queue_thumb_timer_=false;
-  size_t queue_add(const std::vector<std::string>& paths, bool replace = false);
+  size_t queue_add(const std::vector<std::string>& paths, bool replace = false, bool only_new = false);
   std::string remote_verified_path_;
   void queue_play(uint32_t id);  // (in the card, through the cover's turn: flip_)
   struct FolderScan {
@@ -451,6 +500,7 @@ class App {
   HANDLE low_memory_ = nullptr;
   bool helper_memory_rest_ = false;
   double memory_checked_t_ = -10, memory_low_t_ = -100;
+  int weak_pc_test_ = 0;           // (1.5, 7/12) --weak-pc-test 1, --weak-pc-test-before 2 (the framedrop as before)
   bool memory_low_test_ = false;  // --low-memory-test: the signal on for 20 s, 10 s in (checks)
   void check_memory();
   std::string thumb_path_;
@@ -549,6 +599,30 @@ class App {
   std::string sub_languages() const;
   void auto_subs();
   double sub_auto_at_ = -10;  // when Cue chose a film's subtitle itself (its echo is not a choice by hand)  // resolve and apply the interface language
+  // ── (1.5, 9/12) the languages a film opens with (track_lang.h) ──
+  // Biel: "o Cue está colocando minhas legendas em espanhol". A track the engine reported as on
+  // more than a second after the opening counted as the person's choice, and its language as the
+  // one for every film after: the sync's corrected copy, the subtitle taken again after a sound
+  // change, the S key's first track, Cue's own return to an online version. Now only what the
+  // person does is a choice (a row in the menu, the phone, a file loaded or dragged in, a version
+  // picked online): it is noted when it is asked for (hand_*), and kept when the engine says it is on
+  std::vector<std::string> my_languages() const;  // Cue's language, then Windows' region
+  void read_track_langs();                        // every track's language (track_lang::read), the words read before included
+  int64_t remembered_sub(const RecentItem* r);    // -1 nothing remembered, 0 none, >0 the track; -2 remembered and not here
+  int64_t audio_open_ = 0;                        // the sound chosen as the film opened (its language decides the subtitle)
+  int64_t hand_sid_ = -1, hand_aid_ = -1;         // a track asked for by the person (the engine's yes makes it theirs)
+  std::vector<std::string> hand_sub_files_;       // subtitle files the person loaded (normalized), waiting to show up as tracks
+  bool hand_sub_file_ = false;                    // a subtitle chosen by hand in this opening: Cue no longer switches it
+  void note_hand_sub(int64_t sid);
+  void note_hand_audio(int64_t aid);
+  void remember_sub(const Track& t);
+  void remember_audio(const Track& t);
+  // the words of the tracks that say no language, or say two (text_lang.h): read away from the
+  // window's thread once the picture is up, never more than once a track an opening
+  void lang_check();
+  std::vector<std::string> lang_checked_;
+  uint64_t lang_job_ = 0;
+  void lang_heard(uint64_t job, const std::string& film, const std::vector<std::pair<std::string, std::string>>& found);
   void set_language_pref(int lang);    // -1 automatic (follow Windows), else i18n::Lang
   // updates from GitHub Releases: checked every 3 days in the background, or when asked
   enum class Upd { Idle, Checking, Available, Downloading, Launching };
@@ -561,6 +635,7 @@ class App {
   void start_update();
   void on_update(UpdateMsg* m);
   void show_update_state();
+  void update_page();  // (1.5) an unsigned release: its page in the browser
   void say(const std::string& text);
   // (1.4.1) a manual update check's answer: in its own row while Settings is open over the home
   void update_reply(const std::string& text, bool ok = false);
@@ -659,7 +734,7 @@ class App {
   CoverTurnWindow turn_;
   bool turn_on_ = false;             // this flip is the window's
   double cov_hide_ = 0;              // the engine leaves the cover out (> 0) and this much of its shadow
-  double turn_restart_t_ = -1, turn_t_ = 0;
+  double turn_restart_t_ = -1;
   RECT turn_cover_{};                // the cover on screen when the turn began (a moved window ends it)
   std::shared_ptr<CoverArtJob> card_art_, next_art_;  // the cover in the card, and the next song's
   std::string card_art_path_;
@@ -683,6 +758,12 @@ class App {
   // "Skip intro": the parts from the chapters' names, and for an episode without them, from its
   // sound, compared with another episode of the show (sound_parts.h)
   SoundFinder sound_finder_;
+  // (1.5, Biel 6/12; track_mix.h) a recording in parts whose first track may already hold the
+  // others: the first plays alone while the sound helper compares them (mix_answer)
+  TrackMixFinder track_mix_finder_;
+  struct MixWait { uint64_t gen = 0; std::string path; std::vector<int64_t> parts; double at = -1; };
+  MixWait mix_wait_;
+  void mix_answer(const TrackMixFinder::Answer& a);
   std::vector<SkipPart> sound_parts_;
   int sound_state_ = 0;  // 0 not looked at yet, 1 waiting to ask, 2 done, 3 being looked up (look_up)
   double sound_due_ = -1;
@@ -697,6 +778,7 @@ class App {
     bool asked = false, whole = false, by_key = false;  // by_key: the `a` key (says when it is not sure)
     bool touched = false;     // the person moved the delay meanwhile: their choice stands
     std::string print;        // what the track was when it was asked (sub_sync_cache.h)
+    double t0 = 0;            // (1.5) when it started listening: cue.log says how long it took
   } sync_run_;
   bool sync_running_ = false;
   uint64_t sync_seq_ = 0;
@@ -714,6 +796,13 @@ class App {
     int64_t sid = 0;           // the track to go back to when a corrected copy took its place
     std::string copy;          // that copy (its track is removed)
   } sync_undo_;
+  // (1.5, 8/12) the subtitle's notices in words (App::sub_notice): when the last was shown, and the
+  // film whose subtitle was said set right (once a film)
+  static constexpr double kSubNoticeGap = 30;   // s
+  static constexpr double kSubFixedSaid = 1.0;  // s the lines moved, at least, for "legenda acertada"
+  double sub_notice_at_ = -1e9;
+  std::string sub_fixed_film_;
+  void sub_notice(const char* words);
   std::string sync_key(int64_t sid) const;   // "file:<path>" / "id:<n>:<lang>"; "" none
   const Track* sync_sub() const;              // the subtitle track shown
   TrackSync* sync_entry(const std::string& track, bool create);
@@ -725,6 +814,65 @@ class App {
   void sync_look();
   void sync_cancel();
   void sync_answer(SubSyncer::Answer* a);
+  // (1.5) subtitles found online (app_online.cpp; the network in sub_online.cpp, the rules in
+  // core/sub_fetch.h): looked for on their own once the person said yes, or from the menu
+  struct Online {
+    uint64_t gen = 0;          // the look under way or last answered (a new film or look: a new one)
+    std::string film;          // the film it is for
+    bool looked = false;       // this film was looked for already (on its own: once)
+    bool apply_best = false;   // the answer's best is fetched and put on (on its own, or the notice's yes)
+    bool fetching = false;
+    bool auto_pick = false;    // the version being fetched is Cue's choice (the best, on its own)
+    std::vector<sub_fetch::Candidate> list;
+    std::map<int64_t, std::wstring> got;  // by the service's file id: where it was written (fetched once a film)
+    int chosen = -1;
+    // (1.5, B2) the version on now was Cue's own choice; the day's downloads left after the last
+    // fetch; the second try (once a film): the first version and the second
+    bool by_cue = false;
+    int remaining = -1;
+    int first = -1, second = -1;
+    bool back = false;
+    double asked_at = -1, fetch_at = -1;  // (1.5) when the look and the download began: their times in cue.log
+  } online_;
+  std::string since_text(double at) const;
+  void online_film_opened();   // a new film: nothing found yet, the row as this film allows
+  void online_consider();      // its tracks known: look on its own, or ask the first time
+  void online_search(bool apply_best);
+  void online_auto_changed(bool on);  // (1.5, 12/12) "auto" turned on: at once, as opening the film would
+  sub_fetch::Why online_why(std::string* heard = nullptr) const;
+  void online_pick(size_t index);
+  void online_put(const std::wstring& file);
+  void online_unsure(const std::string& track);  // (1.5, B2) the sync, the whole film heard, still not sure
+  void online_answer(WPARAM kind, LPARAM p);
+  void online_view();          // the menu's rows as the state says
+  bool online_can() const;     // this film could look (the key, a file on this PC, a language)
+  // (1.5) the person's own OpenSubtitles account (sub_account.h): the session from Windows'
+  // Credential Manager, the login from the account's page, "sair"
+  struct Account {
+    sub_account::Session session;  // signed in when valid()
+    sub_account::Gate gate;        // refusals in a row: the next try waits
+    uint64_t gen = 0;              // the login under way
+    bool working = false;
+    bool loaded = false;           // looked for in the Credential Manager already
+    bool limit = false;            // the day's downloads without an account used (till Cue closes, or signed in)
+    int pending = -1;              // the version the limit stopped: fetched again once signed in
+    bool tried_email = false;      // the last try's name looked like an e-mail (refused: "use o nome de usuário")
+    double asked_at = -1;          // (1.5, 5/12) when the login was sent: its time in cue.log
+    // (1.5, 5/12) an answer that came back before "entrando…" was seen: held a moment (kShown), so
+    // the word doesn't only flash; its token is wiped if the window closes meanwhile
+    std::unique_ptr<sub_online::LoggedIn> held;
+    static constexpr double kShown = 0.8;
+  } account_;
+  wchar_t typed_high_ = 0;         // a character typed in two halves (WM_CHAR's surrogates)
+  void account_load();
+  void account_login();
+  void account_logout();
+  void account_answer(LPARAM p);
+  void account_told(std::unique_ptr<sub_online::LoggedIn> l);  // the answer shown on the page
+  void account_view();
+  void account_tick();             // the wait after refusals, counted down on the page
+  void account_paste();
+  void caps_refresh();  // (1.5, 5/12) Caps Lock read for the account page
   void sync_undo();
   void sync_mode(bool automatic);
   void sync_delay_changed(double v);
@@ -833,6 +981,8 @@ class App {
   bool step_sub_fx(double t, double dt);
   double scale_for(int cw, int ch, int choice) const;  // DPI + window + choice
   double play_scale(int choice) const;                 // the player's: portrait and music framed close raise it
+  int overlay_corner() const { return corners_round_ ? MulDiv(8, (int)dpi_, 96) : 0; }  // (1.5, 10/12) the overlays keep the window's rounded corners
+  double view_scale() const;  // the player's view: the home's scale over the home, the player's otherwise
   double play_scale_from(double base, int choice) const;  // (1.4.2) the same, from a given interface scale
   void rescale();   // a new interface scale: laid out again as for a new size
   void relayout();  // the window's size or scale changed: everything measured in them, music's framing too
@@ -873,7 +1023,6 @@ class App {
   void kick();
   bool fine_timer_ = false;                      // input arrived: draw now, not on the next timer tick
   void on_play_mouse(int x, int y);
-  int cursor_kind_ = 0;
   void make_cursors();
   void schedule_wake();
   void toggle_fullscreen();
@@ -881,6 +1030,7 @@ class App {
   void begin_window_drag();
   void update_cursor(double t);
   void release_video_window();
+  void let_go_if_released();  // (1.5) a held control whose release never came
   void try_hide_video();
   void shutdown_engine(DWORD max_ms);
   void step_light_out();
@@ -916,7 +1066,6 @@ class App {
   bool vol_gliding_ = false;
   bool interp_sent_ = false;      // the engine's interpolation as last sent (starts "no", see start_engine)
   HWND mpv_win_ = nullptr;
-  double last_move_t_ = 0;
   void set_title(const std::string& t);
   void set_edge_highlight(bool on);
   void apply_theme_frame();
@@ -937,11 +1086,30 @@ class App {
   std::shared_ptr<FileThumbnailJob> next_thumb_job_;
   bool next_thumb_requested_ = false;
   bool next_auto_ = false, next_cancelled_ = false;
+  uint64_t folder_queue_rev_ = 0;  // (1.5) the folder's rows shown in the queue: their own revisions
+  void folder_queue_show();
+  // (1.5, 6/12: "a fila já vem com o resto da pasta") the series of a film opened from a folder, in
+  // order (remote::series_files: the same order "a seguir" follows), the playing one among them;
+  // shown as the queue's rows (QueueEntry::kFolderFirst + index), to play any of them
+  std::vector<std::string> folder_series_;
+  std::vector<uint32_t> folder_row_ids_;               // (each row's id, as folder_series_)
+  std::map<std::string, uint32_t> folder_ids_;         // a file's row id while Cue is open
+  uint32_t folder_next_id_ = QueueEntry::kFolderFirst;
+  uint32_t folder_id_of(const std::string& path);
+  int folder_index_of(uint32_t id) const;
+  std::string folder_shown_;  // (the series the rows show, joined: shown again only when it changes)
+  bool folder_advance_ = false;  // this file was opened by auto-play from the folder (a failure skips it)
   int next_count_ = -1;
   bool media_idle_ = false;
+  // (1.5, 13/12, tarde) a file that would not open was skipped and the next one asked for: the
+  // engine's "idle" from the failed one still arrives after that ask, and was taken as the end of
+  // everything (home, the list let go, the folder's songs as an album). Until the next file loads
+  // (or ends, or a long while passes), that idle is not a reason to go home.
+  double skip_hold_until_ = -1;
   EpisodeAdvance next_advance_;
   bool queue_next_episode();
   std::string next_ep_;                // the next file of this series, or ""
+  uint32_t next_pick_ = 0;             // (1.5, 12/12) the list's "next": the one N and the song's end play
   double remote_toast_at_ = -1000;
   int remote_ticks_ = 0;
   bool remote_start();
@@ -980,6 +1148,7 @@ class App {
   std::vector<Chapter> chapters_all_;  // the engine's list for this file (shown only when Settings allow)
   void select_audio(int64_t id);
   void add_audio_file();
+  void add_sub_files(const std::vector<std::string>& files);
   void adopt_added_audio();
   bool change_audio_graph(const std::string& graph, int64_t single_track);
   struct AudioSwitch {
@@ -1007,8 +1176,28 @@ class App {
   bool audio_lost_ = false, audio_devices_seen_ = false;
   int audio_tries_ = 0;
   void recover_audio();
+  // (1.5) Windows' default sound output, as it was the last time it was looked at: a change in
+  // the list of outputs that leaves it where it was (a screen's HDMI sound waking or sleeping,
+  // another device paired) does not reopen the film's sound (app_measure.cpp)
+  std::wstring default_output_;
+  bool default_output_changed();
+  // (1.5) the start, the minute's use and a change of screen scale, said in cue.log (app_measure.cpp)
+  double engine_dll_ms_ = -1;         // mapping libmpv-2.dll (written by the engine thread before WM_APP_ENGINE)
+  double window_drawn_at_ = -1;       // the window shown and painted once
+  // (1.5, 7/12, Biel: "tem alguma oportunidade de melhorar o tempo de abertura?") the first file's
+  // way from the start: when the engine was ready and when the file was asked for (said once, at
+  // its first picture: app.cpp); a start with a film showed 0.8 s between the two
+  double engine_ready_at_ = -1, first_open_at_ = -1;
+  bool first_open_said_ = false, pending_from_start_ = false;
+  bool startup_said_ = false;
+  void say_startup(bool engine_ok);
+  struct UsageClock { ULONGLONG cpu = 0; double at = -1; int states[6] = {}; int battery = -1; double lost = -1; std::string lost_path; } usage_;
+  void usage_tick();
+  struct DpiChange { double at = -1; UINT from = 0, to = 0; double from_s = 0, handler_ms = 0; int sizes = 0, scales = 0; } dpi_change_;
+  void dpi_change_settled();
   void clear_audio_mix();
   void pick_subs_only(const RecentItem* r);
+  void subs_at_open(const RecentItem* r);  // the remembered subtitle, the series', or Cue's own
   int size_wheel_ = 0;  // ctrl + wheel, summed until a notch
   bool pinned_ = false;  // always on top (this session)
   void toggle_pin();
@@ -1016,8 +1205,23 @@ class App {
   // while the pairing scene is up the film waits, in black and white
   bool scene_paused_ = false;
   double gray_ = 0, gray_target_ = 0, gray_last_ = -1;
-  int gray_sent_ = 0;
   void scene_gray(double t);
+  // (1.5, 7/12) the film's picture, the "imagem" panel's: its light, contrast, colour and detail
+  // (picture_adjust.h). It belongs to the film and stays for the next one of the same folder (a
+  // series' next episode); a film from another folder starts at the default ("usar como padrão")
+  PictureSteps picture_;
+  std::string picture_folder_;
+  double picture_live_[4] = {NAN, NAN, NAN, NAN};  // a slider under the hand: its level between steps
+  bool picture_compare_ = false;  // the original, while the panel's button is held
+  PictureGlide picture_glide_;
+  PictureSent picture_sent_;
+  double dip_dark_ = 0;  // the skip's passage through black (step_dip), given to the engine with the picture
+  double gray_k_ = 0;    // the pairing scene's grey (scene_gray), the same
+  PictureLevels picture_aim() const;
+  void picture_for_file();
+  void picture_changed();
+  bool step_picture(double dt);
+  void send_picture();
   std::vector<std::string> remote_devices_;  // phones connected now, by name
   double remote_peek_want_ = -1;              // a phone's wheel points here (its preview)
   int remote_peek_sent_ = INT_MIN;
@@ -1051,5 +1255,8 @@ class App {
   std::string lan_now();  // the strip's room light at its picture's right edge (see update_blur_cloud)
   double seek_offset_ = 0;    // this file's hr-seek-demuxer-offset (s); 0: the engine's default
   void seek_landed();
+  void seek_landed_at(uint64_t request, double at);  // (1.5, 7/12: the answer to seek_landed's question)
+  uint32_t landed_serial_ = 0;   // the step whose restart asked
+  uint64_t landed_request_ = 0, landed_seq_ = 0;
   void trace(const std::string& msg);  // a routine step: written only with --log
 };

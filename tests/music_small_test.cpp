@@ -8,6 +8,7 @@
 #include "../src/core/i18n.h"
 #include "../src/core/ui_scale.h"
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <tuple>
 #include <vector>
@@ -269,6 +270,35 @@ int main() {
     assert(p->music_card_mode() == 0);
     delete p;
   }
+  // 11. (10/12) the same window, the list opened from the right click (no list button in the bar)
+  //     and closed again: the bar goes back to the column beside the cover (it stayed where the
+  //     list had put it, the controls over the cover; Biel's 4K screen at 175%, 2571 x 1108)
+  int back = 0;
+  for (auto [W, H, s] : std::vector<std::tuple<int, int, double>>{{2571, 1108, 3.0}, {760, 450, 1.5}, {1300, 430, 1.5}, {2100, 680, 2.5}, {1500, 520, 2.0}}) {
+    double t; PlayView* p = song(W, H, s, MusicFrame::Scene, 4, t);
+    if (p->music_card_mode() != 4) { delete p; continue; }
+    double x0, y0; p->place_target(x0, y0);
+    const Rect col = p->card_col_;
+    p->open_panel(PlayView::Panel::Context, PlayView::B_NONE, t);
+    p->open_panel(PlayView::Panel::Queue, p->panel_btn_, t);  // (as R_QUEUE does)
+    for (int i = 0; i < 60; ++i) { p->in.music_view = music_view(p->in.music_scene, MusicFrame::Scene, W, H, p->dock_rect().y, -1, 0, p->music_words_w()); p->changed(t); run(*p, t, 1); }
+    double x1, y1; p->place_target(x1, y1);
+    // (the bar where the list's composition puts it, inside the window: it stayed in the column,
+    // running past the window's right edge)
+    assert(std::fabs(p->px_.x - x1) < 4 * s && std::fabs(p->py_.x - y1) < 4 * s);
+    { const Rect d1 = p->dock_rect(); assert(d1.x >= 0 && d1.r() <= W && d1.b() <= H); }
+    p->close_panel();
+    for (int i = 0; i < 90; ++i) { frame(*p, MusicFrame::Scene); p->changed(t); run(*p, t, 1); }
+    assert(p->music_card_mode() == 4);
+    double x2, y2; p->place_target(x2, y2);
+    assert(std::fabs(x2 - x0) < 1 && std::fabs(y2 - y0) < 1);
+    assert(std::fabs(p->px_.x - x2) < 1 && std::fabs(p->py_.x - y2) < 1);
+    const Rect d = p->dock_rect();
+    assert(d.x >= col.x - 1 && d.r() <= col.r() + 1);  // in the column, not over the cover
+    ++back;
+    delete p;
+  }
+  assert(back >= 3);
   std::printf("music_small_test: ok (%d tall cases)\n", cases);
   return 0;
 }

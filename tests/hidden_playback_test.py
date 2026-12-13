@@ -27,6 +27,7 @@ preamble = r'''
 #include "playback_warmup.h"
 #include <climits>
 #include <cstdint>
+constexpr uint64_t kReplyEvenVolume = (1ull << 43) + 11;
 using UINT_PTR = unsigned;
 using UINT = unsigned;
 static std::map<unsigned, unsigned> timers;
@@ -45,7 +46,7 @@ struct Engine {
   std::vector<Commands> batches;
   double position=15;
   bool cmd_batch(const Commands& c) { batches.push_back(c); return true; }
-  void cmd_vec(const std::vector<std::string>& c) { sent.push_back(c); }
+  void cmd_vec(const std::vector<std::string>& c, uint64_t = 0) { sent.push_back(c); }  // (1.5, 6/12: a reply id for "volume equilibrado")
   void cmd(const std::vector<std::string>& c) { sent.push_back(c); }
   double get_double(const char*, double) { return position; }
   void set_flag_async(const char*, bool) {}
@@ -112,6 +113,7 @@ struct App {
   void seek_soft(std::vector<std::string>);
   bool step_seek_fade(double);
   void cancel_seek_fade(bool restore = true);
+  void flush_in_place();
   bool step_audio_switch(double);
   void step_hidden_playback(double);
 };
@@ -140,6 +142,18 @@ int main() {
   {  // a cancel that hands the sound on (a new song, a close) leaves the gain where it is
     App a;timers.clear();a.seek_soft({"seek","10"});a.switch_gain_=.4;a.cancel_seek_fade(false);
     assert(timers.empty() && a.switch_gain_==.4 && a.seek_fade_.cmd.empty());
+  }
+  {  // (1.5) "volume equilibrado" changing in place: no restart awaited, and a jump right in its fade out sends it first
+    App a;timers.clear();a.seek_fade_.in_place=true;a.seek_fade_.stage=1;a.seek_fade_.t0=a.time;a.seek_fade_.cmd={"set","af","even"};
+    a.time=1.17;a.step_seek_fade(a.time);
+    assert(a.mpv_.sent.size()==1 && a.mpv_.sent[0][2]=="even" && a.seek_fade_.stage==3 && a.switch_gain_==0 && timers.at(App::T_SEEK_FADE)==8);
+    a.time=1.8;a.step_seek_fade(a.time);assert(a.switch_gain_==1 && a.seek_fade_.stage==0 && !a.seek_fade_.in_place && timers.empty());
+    App b;timers.clear();b.seek_fade_.in_place=true;b.seek_fade_.stage=1;b.seek_fade_.t0=b.time;b.seek_fade_.cmd={"set","af","even"};
+    b.time=1.004;b.seek_soft({"seek","30"});
+    assert(b.mpv_.sent.size()==1 && b.mpv_.sent[0][2]=="even" && !b.seek_fade_.in_place && b.seek_fade_.cmd[1]=="30");
+    b.time=1.02;b.step_seek_fade(b.time);assert(b.mpv_.sent.size()==2 && b.seek_fade_.stage==2);  // (a jump waits for its restart)
+    App c;c.seek_fade_.in_place=true;c.seek_fade_.stage=1;c.seek_fade_.cmd={"set","af",""};c.cancel_seek_fade();
+    assert(c.mpv_.sent.size()==1 && c.seek_fade_.stage==0);
   }
   for (const bool reopen : {false,true}) {
     App a;a.audio_switch_.stage=1;a.audio_switch_.at=a.time;a.audio_switch_.reopen=reopen;
@@ -182,11 +196,11 @@ int main() {
   }
   std::cout<<"Hidden reveal: no offscreen iris, pending ratio and active restore geometry remain covered, reveal after settling passed\n";
   std::cout<<"Hidden previews: explicit phone warmup, latest-only decode, no local/color work, no phone/no decode and repeated cached gestures passed\n";
-  std::cout<<"Production transport: hidden seek dispatch/gain recovery, latest target, cancellation, audio graph/reopen/watchdog and close completion without render frames passed\n";
+  std::cout<<"Production transport: hidden seek dispatch/gain recovery, latest target, cancellation, filters changed in place, audio graph/reopen/watchdog and close completion without render frames passed\n";
 }
 '''
 methods = '\n'.join(method(x) for x in [
-    'void App::seek_soft(', 'bool App::step_seek_fade(', 'void App::cancel_seek_fade(',
+    'void App::seek_soft(', 'bool App::step_seek_fade(', 'void App::cancel_seek_fade(', 'void App::flush_in_place(',
     'bool App::step_audio_switch(', 'void App::step_hidden_playback(',
     'void App::thumb_request(', 'void App::thumb_next(', 'void App::try_start_iris('])
 methods += '\n' + '\n'.join(method(x, remote_source) for x in [

@@ -370,6 +370,17 @@ bool natural_less(std::string_view a, std::string_view b) {
   return a < b;
 }
 
+// (1.5, 8/12, Biel's clip "video-feed-4x5-teste" read as S04E05) a screen's shape in a name:
+// "4x5", "9x16", "1x1", "16x9" (a feed, a story, a square, a banner), never written as an
+// episode is ("1x01", "2x10"): an episode's number with a leading zero stays an episode
+static bool screen_ratio(int a, int b, size_t b_digits, bool b_zero) {
+  if (b_zero && b_digits > 1) return false;
+  static const int kRatios[][2] = {{1, 1}, {1, 2}, {2, 1}, {2, 3}, {3, 2}, {3, 4}, {4, 3}, {4, 5}, {5, 4}, {9, 16}, {16, 9},
+                                   {9, 21}, {21, 9}, {10, 16}, {16, 10}, {9, 18}, {18, 9}, {9, 19}, {19, 9}, {9, 20}, {20, 9}, {32, 9}, {9, 32}};
+  for (auto& r : kRatios) if (r[0] == a && r[1] == b) return true;
+  return false;
+}
+
 bool episode_of(std::string_view name, int& season, int& episode, size_t* marker) {
   std::string n = lower(name);
   size_t dot = n.rfind('.');
@@ -403,6 +414,7 @@ bool episode_of(std::string_view name, int& season, int& episode, size_t* marker
     p = k + 1;
     int e = digits(p, 3);
     if (p < n.size() && std::isdigit((unsigned char)n[p])) continue;  // a resolution like 1920x1080
+    if (screen_ratio(s, e, p - k - 1, n[k + 1] == '0')) continue;     // a screen's shape: "4x5", "9x16"
     season = s; episode = e; if (marker) *marker = a;
     return true;
   }
@@ -413,6 +425,9 @@ bool episode_of(std::string_view name, int& season, int& episode, size_t* marker
     for (size_t k = n.find(ws); k != std::string::npos; k = n.find(ws, k + 1)) {
       if (!boundary(k)) continue;
       size_t p = k + ws.size();
+      // (1.5, 8/12) a lone "e" is also "and" ("Parte 1 e 2"): it takes its number right after it
+      // ("e02", "E.3"), never after a space
+      if (ws == "e" && p < n.size() && n[p] == ' ') continue;
       while (p < n.size() && (n[p] == ' ' || n[p] == '.' || n[p] == '_' || n[p] == '-')) ++p;
       int e = digits(p, 4);
       if (e >= 0 && (p >= n.size() || !std::isalpha((unsigned char)n[p]))) { season = 0; episode = e; if (marker) *marker = k; return true; }
@@ -564,7 +579,17 @@ std::string number_shape(std::string_view name) {
   std::string out; bool any = false;
   for (size_t i = 0; i < stem.size();) {
     if (stem[i] >= '0' && stem[i] <= '9') {
+      const size_t from = i;
       while (i < stem.size() && stem[i] >= '0' && stem[i] <= '9') ++i;
+      // (1.5, 8/12) a size or a screen's shape ("1920x1080", "4x5", "9x16") is part of the name, not
+      // a number it is counted by: "post-4x5" and "post-9x16" are two formats, not two parts
+      if (i + 1 < stem.size() && (stem[i] == 'x' || stem[i] == 'X') && stem[i + 1] >= '0' && stem[i + 1] <= '9' &&
+          (from == 0 || !std::isalnum((unsigned char)stem[from - 1]))) {
+        ++i;
+        while (i < stem.size() && stem[i] >= '0' && stem[i] <= '9') ++i;
+        for (size_t k = from; k < i; ++k) out += (char)std::tolower((unsigned char)stem[k]);
+        continue;
+      }
       out += '#'; any = true;
     } else out += (char)std::tolower((unsigned char)stem[i++]);
   }
@@ -590,6 +615,52 @@ std::string next_in_series(std::string_view current, const std::vector<std::stri
   const std::string cur = lower(current);
   for (size_t i = 0; i + 1 < same.size(); ++i) if (lower(same[i]) == cur) return same[i + 1];
   return "";
+}
+
+std::vector<std::string> series_files(std::string_view current, const std::vector<std::string>& siblings, size_t limit) {
+  std::vector<std::string> out;
+  if (!is_video_name(current) || limit == 0) return out;
+  const std::string cur = lower(current);
+  struct E { std::string name; int s = 0, e = 0; };
+  std::vector<E> list;
+  int cs = 0, ce = 0;
+  if (episode_of(current, cs, ce)) {
+    for (auto& f : siblings) {
+      int s = 0, e = 0;
+      if (!is_video_name(f) || !episode_of(f, s, e) || !same_series(current, f)) continue;
+      list.push_back({f, s, e});
+    }
+    // by season and episode, alike ones by their names (next_episode picks the first of them)
+    std::sort(list.begin(), list.end(), [](const E& a, const E& b) {
+      if (a.s != b.s) return a.s < b.s;
+      if (a.e != b.e) return a.e < b.e;
+      return natural_less(a.name, b.name);
+    });
+    // one name an episode: the first, or the playing one when it is one of them
+    std::vector<E> one;
+    for (size_t i = 0; i < list.size();) {
+      size_t j = i;
+      while (j < list.size() && list[j].s == list[i].s && list[j].e == list[i].e) ++j;
+      size_t pick = i;
+      for (size_t k = i; k < j; ++k) if (lower(list[k].name) == cur) pick = k;
+      one.push_back(list[pick]);
+      i = j;
+    }
+    list = std::move(one);
+  } else {
+    const std::string shape = number_shape(current);
+    if (shape.empty()) return {std::string(current)};
+    for (auto& f : siblings) if (is_video_name(f) && number_shape(f) == shape) list.push_back({f});
+    std::sort(list.begin(), list.end(), [](const E& a, const E& b) { return natural_less(a.name, b.name); });
+  }
+  size_t here = list.size();
+  for (size_t i = 0; i < list.size(); ++i) if (lower(list[i].name) == cur) { here = i; break; }
+  if (here == list.size()) return {std::string(current)};  // (not in its own folder's list: alone)
+  // a long series: kept around the playing one, a few before it, the most after it
+  size_t first = 0;
+  if (list.size() > limit) first = std::min(here - std::min(here, limit / 5), list.size() - limit);
+  for (size_t i = first; i < list.size() && out.size() < limit; ++i) out.push_back(list[i].name);
+  return out;
 }
 
 bool looks_like_series(const std::vector<std::string>& names) {
@@ -644,10 +715,27 @@ bool path_within(std::string_view root, std::string_view path) {
 // ── JSON ────────────────────────────────────────────────────────────
 std::string escape(std::string_view s) { return json_quote(std::string(s)); }
 
+bool page_word(std::string_view key) {
+  for (std::string_view p : {"remote.", "queue.", "player.skip_", "online."})
+    if (key.substr(0, p.size()) == p) return true;
+  for (std::string_view w : {"number.decimal", "audio.even_volume", "more.auto_next", "tip.fullscreen", "tip.exit_fullscreen"})
+    if (key == w) return true;
+  return false;
+}
+
+std::string cut_text(std::string s, size_t max) {
+  if (s.size() <= max) return s;
+  size_t end = max;
+  while (end > 0 && ((unsigned char)s[end] & 0xc0) == 0x80) --end;
+  s.resize(end);
+  return s + "\xe2\x80\xa6";
+}
+
 std::string state_json(const State& s) {
   std::string o = "{\"t\":\"state\",\"view\":";
   o += s.playing_view ? "\"play\"" : "\"home\"";
   o += ",\"file\":" + escape(s.file);
+  if (!s.name.empty()) o += ",\"name\":" + escape(s.name);
   o += ",\"pos\":" + num(s.pos, 2) + ",\"dur\":" + num(s.dur, 2) + ",\"speed\":" + num(s.speed, 2);
   o += ",\"vol\":" + num(s.volume, 0);
   o += std::string(",\"paused\":") + (s.paused ? "true" : "false");
@@ -670,6 +758,7 @@ std::string state_json(const State& s) {
   o += ",\"queueResult\":"+std::to_string(s.queue_result);
   o += ",\"queueNoticeId\":"+std::to_string(s.queue_notice_id)+",\"queueNotice\":"+escape(s.queue_notice);
   o += ",\"next\":" + escape(s.next);
+  o += ",\"nextId\":" + std::to_string(s.next_id);
   o += ",\"prev\":" + escape(s.prev);
   if (!s.skip.empty()) o += ",\"skip\":{\"kind\":" + escape(s.skip) + ",\"to\":" + num(s.skip_to, 1) + "}";
   if (s.chapters.size() >= 2) {
@@ -680,6 +769,17 @@ std::string state_json(const State& s) {
     o += "]";
   }
   o += std::string(",\"nextAuto\":") + (s.next_auto ? "true" : "false");
+  o += std::string(",\"even\":") + (s.even_volume ? "true" : "false") + ",\"autoplay\":" + (s.auto_next ? "true" : "false") +
+       ",\"fs\":" + (s.fullscreen ? "true" : "false");
+  if (s.online_available) {
+    // [label, word, chosen]: words cut at 80 bytes, as the chapters' names
+    auto cut = [](const std::string& w) { return cut_text(w, 80); };
+    o += std::string(",\"online\":{\"av\":true,\"auto\":") + (s.online_auto ? "true" : "false") +
+         ",\"st\":" + std::to_string(std::clamp(s.online_state, 0, 6)) + ",\"v\":[";
+    for (size_t i = 0; i < s.online.size() && i < kMaxOnlineRows; ++i)
+      o += (i ? ",[" : "[") + escape(cut(s.online[i].label)) + "," + escape(cut(s.online[i].word)) + "," + (s.online[i].chosen ? "true" : "false") + "]";
+    o += "]}";
+  }
   if (!s.lang.empty()) o += ",\"lang\":" + escape(s.lang);
   o += ",\"color\":" + escape(s.color);
   o += ",\"media\":" + std::to_string(s.media) + "}";
@@ -730,6 +830,15 @@ bool parse_command(std::string_view text, Command& out) {
   if (out.c == "subsync") return out.v == 0 || out.v == 1;
   if (out.c == "subsyncundo") return out.v == 1;
   if (out.c == "audio") return out.v >= -1 && out.v <= 1000;
+  // (1.5, 7/12) the PC's switches, and the online page (a version by its place in the list, with
+  // its label: a list that changed meanwhile never picks another one)
+  if (out.c == "fs" || out.c == "even" || out.c == "autoplay" || out.c == "online-auto") return out.v == 0 || out.v == 1;
+  if (out.c == "online-pick") {
+    out.label = j["label"].str();
+    return out.v >= 0 && out.v < (double)kMaxOnlineRows && std::floor(out.v) == out.v && !out.label.empty() && out.label.size() <= 256 &&
+           out.label.find('\0') == std::string::npos;
+  }
+  if (out.c == "online-search") return out.v == 1;
   return false;
 }
 

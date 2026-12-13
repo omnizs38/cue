@@ -14,3 +14,8 @@ state.json.*
 __pycache__/
 *.pyc
 /dist/
+# (1.5) the subtitle service's key: only in the builds Biel makes, never in the repository
+/osdb.key
+# (1.5, security) the author's update keys: only on the author's own media, never in the repository
+/update-key.pem
+*.pem

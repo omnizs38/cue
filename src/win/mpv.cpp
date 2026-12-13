@@ -206,6 +206,7 @@ std::vector<Track> Mpv::parse_tracks(const mpv_node* n) {
     if (const mpv_node* par = node_get(t, "demux-par"); par && par->format == MPV_FORMAT_DOUBLE) tr.demux_par = par->u.double_;
     if (const mpv_node* rot = node_get(t, "demux-rotation"); rot && rot->format == MPV_FORMAT_INT64) tr.demux_rotation = (int)rot->u.int64;
     tr.hearing_impaired = node_flag(node_get(t, "hearing-impaired"));
+    tr.channels = (int)node_int(node_get(t, "demux-channel-count"));
     const auto* metadata=node_get(t,"metadata");
     if(tr.title.empty()) {tr.title=node_str(node_get(metadata,"TITLE"));if(tr.title.empty())tr.title=node_str(node_get(metadata,"title"));}
     // (1.4.1) a name kept outside the title: an MP4 track's own name ("name", OBS's track names),

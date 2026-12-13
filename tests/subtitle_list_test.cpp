@@ -20,7 +20,8 @@ int main() {
     track.forced=id%5==0;track.hearing_impaired=id%7==0;tracks.push_back(track);
   }
   auto labels=track_labels(tracks);
-  assert(labels.size()==500&&labels[0].find("US")!=std::string::npos&&labels[0].find(tracks[0].title)!=std::string::npos);
+  // (1.5, 9/12: the region only where it tells two tracks apart; one English here, so "English")
+  assert(labels.size()==500&&labels[0].rfind("English",0)==0&&labels[0].find("US")==std::string::npos&&labels[0].find(tracks[0].title)!=std::string::npos);
   assert(labels[6].find("SDH")!=std::string::npos&&labels[4].find(tr(str::track_forced))!=std::string::npos);
   Track unknown;unknown.id=1001;unknown.type="sub";unknown.title="Bulgarian (Bulgaria) complete subtitle";
   assert(track_label(unknown,{unknown})==unknown.title);

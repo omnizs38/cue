@@ -4,6 +4,7 @@
 // icon, "subtitles on") as if the person had clicked.
 #include <memory>
 #include "../core/detached_thread.h"
+#include "../core/track_lang.h"
 #include <mutex>
 #include <thread>
 #include "app.h"
@@ -84,13 +85,13 @@ void App::remote_stop(bool tell_phones) {
   log("remote off");
 }
 
-// The page's words, in Cue's language: every "remote.*" text and the decimal separator.
+// The page's words, in Cue's language (remote::page_word says which).
 void App::remote_boot() {
   std::string o = "window.CUE={\"lang\":" + json_quote(i18n::tag(i18n::language())) + ",\"strings\":{";
   bool first = true;
   for (int i = 0; i < str::kCount; ++i) {
     std::string key = i18n::key_name((str::Id)i);
-    if (key.rfind("remote.", 0) != 0 && key.rfind("queue.",0)!=0 && key.rfind("player.skip_", 0) != 0 && key != "number.decimal") continue;
+    if (!remote::page_word(key)) continue;
     o += (first ? "" : ",") + json_quote(key) + ":" + json_quote(tr((str::Id)i));
     first = false;
   }
@@ -209,6 +210,18 @@ void App::remote_publish() {
   if (st.playing_view) {
     st.file = file_name(path_);
     if (audio_only_) { st.title = play_.in.music_title; st.artist = play_.in.music_artist; }
+    else {
+      // (1.5, 8/12) the phone said the file's name as it is ("Severance.S02E03.Who.Is.Alive.2160p...")
+      // where the home and Windows' card say it cleaned: the same words now (read once a file)
+      static std::string named_path, named;
+      if (named_path != path_) {
+        std::string t, sub;
+        remote::card_words(st.file, t, sub);
+        named = sub.empty() ? t : t + " \xc2\xb7 " + sub;
+        named_path = path_;
+      }
+      st.name = named;
+    }
     st.pos = in.time;
     st.dur = in.dur;
     st.speed = in.speed;
@@ -240,6 +253,7 @@ void App::remote_publish() {
     if (amix_) { st.audio_index = -1; st.audio_mix = (int)in.amix_ids.size(); }  // several at once
     st.next_auto = next_auto_ && !next_cancelled_ && !store_.loop && remote_timer_ != -1;
     st.next = next_ep_.empty() ? "" : file_name(next_ep_);
+    st.next_id = queue_.active() ? (long long)play_.in.queue_next_id : -1;  // (the phone's list marks the same "next" as the PC's)
     // the one "prev" opens: the PC's own previous (P), shuffle included
     if (queue_.active()) if (const auto* p = shuffle_previous()) st.prev = file_name(p->path);
     st.skip = play_.offered_skip(&st.skip_to);  // "skip intro": the phone shows it too
@@ -258,6 +272,23 @@ void App::remote_publish() {
         st.chapters.emplace_back(in.chapters[i].t, std::move(name));
       }
     }
+  }
+  // (1.5, 7/12) the switches the phone's menu has, and the window filling the screen
+  st.even_volume = store_.even_volume;
+  st.auto_next = store_.auto_next;
+  st.fullscreen = fullscreen_;
+  // (1.5, 7/12) the subtitles found online, as the PC's page has them (the person forgot one: the
+  // phone looks too)
+  if (st.playing_view && !audio_only_ && in.online_available) {
+    using OS = PlayInput::OnlineState;
+    st.online_available = true;
+    st.online_auto = in.online_auto;
+    st.online_state = in.online_state == OS::Searching ? 1 : in.online_state == OS::Found ? 2 : in.online_state == OS::None ? 3
+                    : in.online_state == OS::Offline ? 4 : in.online_state == OS::Busy ? 5 : in.online_state == OS::Limit ? 6 : 0;
+    // (the day's limit with versions still listed: the PC's page says it above "entrar com sua conta")
+    if (st.online_state != 1 && in.online_limit && in.account_name.empty() && !in.online.empty()) st.online_state = 6;
+    for (size_t i = 0; i < in.online.size() && i < remote::kMaxOnlineRows; ++i)
+      st.online.push_back({play_.online_label(i), play_.online_word(i), in.online[i].chosen});
   }
   st.timer = remote_timer_;
   st.timer_left = remote_timer_ > 0 ? std::max(0.0, remote_timer_end_ - now()) : 0;
@@ -334,7 +365,7 @@ void App::remote_validate(remote::Command cmd) {
     cmd.path = item->path; job->from_pc = true;
   } else if (cmd.c == "next") {
     if (queue_.active()) {
-      const auto* item = queue_following(); if (!item) return;
+      const auto* item = queue_next_chosen(); if (!item) return;
       cmd.c = "queue-play"; cmd.v = item->id; cmd.path = item->path;
     } else cmd.path = next_ep_;
     job->from_pc = true;
@@ -461,7 +492,7 @@ void App::remote_command(const remote::Command& c) {
       what_until_ = in.time;
       what_sid_ = in.sid;
       what_vis_ = in.sub_visible;
-      if (in.sid == 0) mpv_.set_async("sid", std::to_string(in.subs[0].id));
+      if (in.sid == 0) mpv_.set_async("sid", std::to_string(track_lang::choose_on(in.subs, my_languages())));  // (the person's language: 9/12)
       mpv_.set_flag_async("sub-visibility", true);
     }
     if (in.paused || eof_) play_.remote_toggle_pause(t);
@@ -493,6 +524,22 @@ void App::remote_command(const remote::Command& c) {
     return;
   } else if (k == "skip-part") {
     play_.remote_skip();  // (nothing when no part is offered any more)
+  } else if (k == "fs") {
+    // (1.5, 7/12) the window fills the screen, or leaves it (as F; never the mini player's)
+    if ((c.v > 0.5) != fullscreen_) play_.remote_act(PA::Fullscreen);
+  } else if (k == "even") {
+    if ((c.v > 0.5) != store_.even_volume) play_.remote_act(PA::EvenVolume, c.v > 0.5 ? 1 : 0);
+  } else if (k == "autoplay") {
+    if ((c.v > 0.5) != store_.auto_next) play_.remote_act(PA::AutoNext, c.v > 0.5 ? 1 : 0);
+  } else if (k == "online-auto") {
+    if (in.online_available && (c.v > 0.5) != store_.online_auto) play_.remote_act(PA::OnlineAuto, c.v > 0.5 ? 1 : 0);
+  } else if (k == "online-pick") {
+    // the version the phone showed at that place, still there and not on already (as the PC's row)
+    const size_t i = (size_t)c.v;
+    if (in.online_available && i < in.online.size() && !in.online[i].chosen &&
+        remote::cut_text(play_.online_label(i), 80) == c.label) play_.remote_act(PA::OnlinePick, (double)i);
+  } else if (k == "online-search") {
+    if (in.online_available && in.online_state != PlayInput::OnlineState::Searching) play_.remote_act(PA::OnlineSearch);
   } else {
     return;
   }
@@ -515,12 +562,25 @@ void App::end_what(bool restore) {
 // Shuffle (music): see ShuffleDeck (core/queue.h). It never runs out: when every song has played,
 // a new round is dealt, repeat or not (shuffle is "keep the music going, in any order"; a round
 // that ended left next with nothing to do)
-bool App::shuffle_on() const { return store_.shuffle && audio_only_ && queue_.active() && queue_.items().size() > 1; }
+// (1.5, 12/12) a song is music from the moment it is asked for (by its name), not only once the
+// engine has looked at it: the deck sees every change of song (one that opens, one that will not
+// open and is skipped), so a song left in the middle of its opening is never dealt again in the round
+// and the one after it is the deck's, not the list's row below
+bool App::shuffle_on() const { return store_.shuffle && (audio_only_ || play_.in.audio_only) && queue_.active() && queue_.items().size() > 1; }
 void App::shuffle_reset() { shuffle_.reset(); }
 const MediaQueue::Item* App::shuffle_previous() const {
   if (!shuffle_on()) return queue_.previous();
   shuffle_.sync(queue_, true);
   return shuffle_.previous(queue_);
+}
+
+// (1.5, 12/12, Biel's PC: with shuffle on, about 3 in 10 songs that ended on their own went to
+// another song than the list's "next"; N always played it) The list's "next" is decided once, when it
+// is shown; N, the end of the song and the phone play that one, while it is still in the list
+const MediaQueue::Item* App::queue_next_chosen() const {
+  if (next_pick_ && next_pick_ != queue_.current())
+    if (const auto* i = queue_.get(next_pick_)) return i;
+  return queue_following();
 }
 
 const MediaQueue::Item* App::queue_following() const {
@@ -536,18 +596,25 @@ const MediaQueue::Item* App::queue_following() const {
 // Which file plays after this one: the next episode, by its number, else by name.
 void App::find_next_episode() {
   next_ep_.clear();
+  folder_series_.clear();
   next_auto_ = false; play_.in.has_next = false;
   if (queue_.active()) {
-    if (auto* next=queue_following()) { next_ep_=next->path; next_auto_=true; }
+    const auto* next=queue_following();
+    next_pick_=next?next->id:0;
+    if (next) { next_ep_=next->path; next_auto_=audio_only_||store_.auto_next; }  // (a film waits when the person said so)
     play_.set_next_details(file_name(next_ep_));
     next_thumb_job_.reset(); next_thumb_requested_=false;
     play_.in.has_next=!next_ep_.empty();
+    play_.in.queue_next_id=next?(int64_t)next->id:0;  // (the list marks this one "next", shuffle's pick included)
     play_.in.has_prev=shuffle_previous()!=nullptr;
     play_.in.next_title=audio_only_&&next_auto_&&!store_.loop?file_stem(next_ep_):"";  // repeating this one: nothing follows
     return;
   }
+  next_pick_ = 0;
   play_.in.has_prev = false;
+  play_.in.queue_next_id = -1;
   play_.in.next_title.clear();
+  folder_queue_show();  // (nothing yet: an earlier film's pair leaves the queue)
   if (path_.empty() || path_.find("://") != std::string::npos) return;
   std::filesystem::path p(widen(path_));
   std::filesystem::path dir = p.parent_path();
@@ -564,13 +631,61 @@ void App::find_next_episode() {
     next = remote::next_file(mine, songs);
   } else {
     next = remote::next_in_series(mine, names);
+    // (1.5, 6/12) the whole series, in the same order, for the queue's rows (this one by its own path)
+    for (auto& n : remote::series_files(mine, names, QueueEntry::kFolderCount))
+      folder_series_.push_back(MediaQueue::same_path(n, mine) ? path_ : narrow((dir / widen(n)).wstring()));
+    if (folder_series_.size() < 2) folder_series_.clear();
   }
-  next_auto_ = !audio_only_ && !next.empty();
+  next_auto_ = !audio_only_ && !next.empty() && store_.auto_next;  // (1.5, GitHub #25)
   if (!next.empty()) next_ep_ = narrow((dir / widen(next)).wstring());
   play_.set_next_details(file_name(next_ep_));
   next_thumb_job_.reset(); next_thumb_requested_ = false;
   play_.in.has_next = !next_ep_.empty();
+  folder_queue_show();
+}
 
+// (1.5, Biel 1/12: "o autoplay na playlist") A film from a folder, with no list of the person's
+// own: the queue shows it with the folder's episodes, so its "auto-play" switch has something to
+// speak of. None is in the list: they cannot be dragged, removed or cleared, and a click on one
+// plays it. (6/12, users: "carregasse sozinho o resto dos arquivos da pasta, já em ordem") the
+// whole series of the folder, in order, the ones before this one first (to go back); before, only
+// this one and the next
+void App::folder_queue_show() {
+  if (queue_.active()) return;
+  std::vector<std::string> rows = audio_only_ || path_.empty() ? std::vector<std::string>{} : folder_series_;
+  if (rows.empty() && !audio_only_ && !path_.empty() && !next_ep_.empty()) rows = {path_, next_ep_};  // (as before)
+  folder_series_ = rows;  // (what a click on a row plays: QueuePlay)
+  std::string shown;
+  for (auto& r : rows) shown += r + '\n';
+  const bool had = !play_.in.queue.empty();
+  if (rows.empty() && !had) { folder_shown_.clear(); return; }
+  if (shown == folder_shown_ && had == !rows.empty()) return;  // (the same rows: nothing to redo)
+  folder_shown_ = shown;
+  play_.in.queue.clear();
+  folder_row_ids_.clear();
+  for (size_t i = 0; i < rows.size() && i < QueueEntry::kFolderCount; ++i) {
+    folder_row_ids_.push_back(folder_id_of(rows[i]));
+    play_.in.queue.push_back({folder_row_ids_.back(), file_name(rows[i]), MediaQueue::same_path(rows[i], path_), false, true});
+  }
+  play_.in.queue_revision = (uint64_t(1) << 63) | ++folder_queue_rev_;
+  play_.changed(now());
+}
+
+// a folder row's id: the same for a file while Cue is open (its picture stays its own)
+uint32_t App::folder_id_of(const std::string& path) {
+  std::string key = path;
+  for (auto& c : key) c = c == '/' ? '\\' : (char)std::tolower((unsigned char)c);
+  if (auto it = folder_ids_.find(key); it != folder_ids_.end()) return it->second;
+  if (folder_next_id_ >= QueueEntry::kFolderNow || folder_ids_.size() > 20000) {  // (a very long session: start again)
+    folder_ids_.clear();
+    folder_next_id_ = QueueEntry::kFolderFirst;
+  }
+  return folder_ids_[key] = folder_next_id_++;
+}
+int App::folder_index_of(uint32_t id) const {
+  for (size_t i = 0; i < folder_row_ids_.size() && i < folder_series_.size(); ++i)
+    if (folder_row_ids_[i] == id) return (int)i;
+  return -1;
 }
 
 // Capture the destination before idle notifications can clear discovery state.
@@ -618,8 +733,11 @@ void App::lan_refresh() {
   }
   auto state = lan_;
   HWND hwnd = hwnd_;
-  start_detached([state, hwnd] {
-    std::string ip = lan_address();
+  // (1.5, stability) a worker Windows will not make, or a failure in it, never ends Cue: the
+  // address is asked for again next time
+  auto worker = [state, hwnd]() noexcept {
+    std::string ip;
+    try { ip = lan_address(); } catch (...) {}
     {
       std::lock_guard<std::mutex> lock(state->mu);
       state->ip = std::move(ip);
@@ -627,7 +745,13 @@ void App::lan_refresh() {
       state->busy = false;
     }
     PostMessageW(hwnd, WM_APP_LAN, 0, 0);
-  });
+  };
+  try {
+    start_detached(std::move(worker));
+  } catch (...) {
+    std::lock_guard<std::mutex> lock(state->mu);
+    state->busy = false;
+  }
 }
 
 // the address for the scene: the last one the worker found (a fresh look is asked at once); the
@@ -686,6 +810,7 @@ void App::open_remote_scene() {
   if (mode_ == Mode::Play && loaded_ && !play_.in.paused && !eof_) { request_pause(true); scene_paused_ = true; }
   gray_target_ = film ? 1 : 0;
   gray_last_ = -1;
+  scene_.set_corner(overlay_corner());
   scene_.show(hwnd_, s_, now());
   log("remote pairing open");
 }
@@ -698,8 +823,9 @@ void App::scene_gray(double t) {
   double step = reduce_motion() ? 1.0 : dt / 0.35;
   gray_ = gray_ < gray_target_ ? std::min(gray_target_, gray_ + step) : std::max(gray_target_, gray_ - step);
   double k = gray_ < 0.5 ? 2 * gray_ * gray_ : 1 - 2 * (1 - gray_) * (1 - gray_);
-  int sat = -(int)std::lround(100 * k);
-  if (sat != gray_sent_ && mpv_ok_) { mpv_.set_double_async("saturation", sat); gray_sent_ = sat; }
+  // (1.5: given with the film's picture, whose own colour it drains with the rest)
+  gray_k_ = k;
+  send_picture();
 }
 
 void App::remote_scene_action(RemoteAction a) {

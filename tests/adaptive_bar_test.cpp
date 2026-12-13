@@ -46,7 +46,12 @@ int main() {
       PlayView p; p.in.dur=300;p.in.controls_free=true;
       p.resize(w,h,scale);double t=1;p.reset(t);
       for(int i=0;i<40;++i){t+=1./60;p.activity(t);p.tick(t,1./60);}
-      assert(!p.mini_ && !p.vol_folded_ && p.in_bar(B::B_LOOP) && p.in_bar(B::B_CC));
+      // (1.5, 3/12: the standard size no longer 1.5 at 100%, so "maior" steps up to 3 in a window of
+      // 1000 px, narrower than its full bar, 400 art px: there repeat goes to "..." like any narrow
+      // window's; every other size and window keeps the whole bar)
+      const bool narrower = w < kRegularDockRoom * scale;
+      assert(!p.mini_ && !p.vol_folded_ && (p.in_bar(B::B_LOOP) || (narrower && choice == 3 && p.overflowed(B::B_LOOP))) && p.in_bar(B::B_CC));
+      assert(!narrower || choice == 3);
       assert(p.dw_>=std::min(w*.80,800*scale) && p.dw_<=w);
       for(auto& a:p.hots_)for(auto& b:p.hots_)
         if(&a!=&b && a.r.h==(int)(16*scale) && b.r.h==(int)(16*scale))

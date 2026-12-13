@@ -95,7 +95,10 @@ int main() {
       // on release, the same size; or a step bigger at the largest sizes, where the bar, held at
       // its old size during the drag, took some of the menu's room (never smaller)
       assert(p.panel_draw_s() >= during && p.panel_draw_s() <= sf);
-      if (choice != 3) assert(p.panel_draw_s() == during);
+      // (also wherever the held bar is far bigger than the one to come: the 3600x2000 screen at
+      // 168 dpi, its bar held at 5.5 over 4.0, once Settings had one row more, 1.5's "volume
+      // equilibrado", 30/11)
+      if (choice != 3 && s0 - sf < 1.5) assert(p.panel_draw_s() == during);
       ++sweeps;
     }
   std::printf("Menu while sizing: Settings only gets closer as the window shrinks (but where the interface steps down), laid out mid-drag in the scale to come, no jump on release but at the largest size (%d sweeps, %d sizes) passed\n", sweeps, steps);

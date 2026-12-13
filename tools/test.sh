@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build/tests/obj
 # the translation catalogs: complete, same placeholders, plural forms (also checked again in C++)
-if command -v python3 >/dev/null; then python3 tools/gen_i18n.py --check; python3 tools/gen_remote_page.py --check; fi
+if command -v python3 >/dev/null; then python3 tools/gen_i18n.py --check; python3 tools/gen_remote_page.py --check; python3 tools/gen_latin_glyphs.py --check; fi
 # Under MSYS2/MinGW the portable sources take their native Windows branches, which use the
 # system's CNG and DPAPI. Elsewhere (the CI's Linux) these libraries do not exist.
 libs=()
@@ -29,9 +29,12 @@ for source in tests/*_test.cpp; do
   [[ "$source" == tests/open_with_win_test.cpp ]] && continue  # Windows only (the registry, redirected)
   [[ "$source" == tests/remote_path_win_test.cpp ]] && continue  # Windows only (reparse points, resolved handles)
   [[ "$source" == tests/home_folder_win_test.cpp ]] && continue  # Windows only (the home's folder on a real disk)
+  [[ "$source" == tests/update_verify_win_test.cpp ]] && continue  # Windows only (the update's signature, CNG)
+  [[ "$source" == tests/sub_sync_scratch_win_test.cpp ]] && continue  # Windows only (the sync's scratch lock)
   executable="build/tests/$(basename "${source%.cpp}")"
   g++ -std=c++20 -O2 "$source" "${objects[@]}" ${libs[@]+"${libs[@]}"} -o "$executable"
-  "$executable"
+  # (1.5, pull request #29) a test that hangs is named and stops the run, instead of holding it
+  timeout -k 30 600 "$executable" || { echo "FAILED $source (timeout or exit code)"; exit 1; }
 done
 
 # Windows-native filesystem boundary: junctions and resolved handles (the portable path tests
@@ -47,11 +50,17 @@ case "$(uname -s)" in
     g++ -std=c++20 -O2 -Wall -Wextra -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DNOMINMAX tests/home_folder_win_test.cpp \
       src/win/home_folder_win.cpp "${objects[@]}" ${libs[@]+"${libs[@]}"} -o build/tests/home_folder_win_test.exe
     build/tests/home_folder_win_test.exe
+    g++ -std=c++20 -O2 -Wall -Wextra -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DNOMINMAX tests/update_verify_win_test.cpp \
+      src/win/update_verify.cpp "${objects[@]}" -lbcrypt -o build/tests/update_verify_win_test.exe
+    build/tests/update_verify_win_test.exe
+    g++ -std=c++20 -O2 -Wall -Wextra -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DNOMINMAX tests/sub_sync_scratch_win_test.cpp \
+      "${objects[@]}" ${libs[@]+"${libs[@]}"} -o build/tests/sub_sync_scratch_win_test.exe
+    build/tests/sub_sync_scratch_win_test.exe
     ;;
 esac
 
 # Headless transport methods with a fake engine/timer; no Win32 or renderer required.
-if command -v python3 >/dev/null; then python3 tests/hidden_playback_test.py; fi
+if command -v python3 >/dev/null; then python3 tests/hidden_playback_test.py; python3 tests/update_sign_test.py; python3 tests/delay_directory_test.py; python3 tests/pe_identity_test.py; fi
 
 # Deterministic production JavaScript transport regressions (no browser dependency).
 if command -v node >/dev/null; then node tests/remote_lifecycle_test.cjs; node tests/remote_fetch_test.cjs; node tests/remote_auth_page_test.cjs; fi

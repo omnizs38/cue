@@ -204,7 +204,9 @@ inline void home_order(std::vector<LiveRecent>& v, size_t max) {
       if (i > 0) std::rotate(v.begin(), v.begin() + (std::ptrdiff_t)i, v.begin() + (std::ptrdiff_t)i + 1);
       break;
     }
-  if (v.size() > max) v.resize(max);
+  // (erase, the same as a resize that only shrinks: GCC read the resize as a possible growth and
+  // warned of a write past the end, four times in the Windows build)
+  if (v.size() > max) v.erase(v.begin() + (std::ptrdiff_t)max, v.end());
 }
 
 // A title as the home shows it: without what is only technical in brackets ("(audio)",

@@ -19,7 +19,7 @@
 
 // What the warm-up prepared, written in shader-cache\warm.txt when it ends well. Made again when
 // any part changes: this list of steps, the shader file, Cue's version, the kind of graphics.
-inline constexpr int kShaderWarmSteps = 6;  // 6: the three kinds of song first, their sizes after (26/11, 23h30)
+inline constexpr int kShaderWarmSteps = 7;  // 7: a film's picture adjusted (1.5, 7/12); 6: the three kinds of song first, their sizes after (26/11, 23h30)
 // (23h40: held still by Cue while it plays; the steps unchanged, the mark too)
 std::string shader_warm_mark(const std::string& gpu_tier);
 

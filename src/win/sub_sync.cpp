@@ -12,11 +12,14 @@
 #include <iterator>
 #include <thread>
 
+#include "helper_job.h"
+#include "../core/detached_thread.h"
 #include "../core/file_io.h"
 #include "../core/sub_ref.h"
 #include "../core/sub_sync_cache.h"
 #include "mpv.h"
 #include "platform.h"
+#include "sub_sync_scratch.h"
 
 namespace {
 
@@ -63,7 +66,7 @@ class EngineSound final : public subsync::SoundSource {
   double engine_start = 0;  // seconds to start the engine (once)
 
  private:
-  std::wstring pcm(int i) const { return scratch_ + (i ? L".b.pcm" : L".a.pcm"); }
+  std::wstring pcm(int i) const { return scratch_ + widen(subsync::kScratchSamples[i ? 1 : 0]); }
 
   bool boot() {
     const auto t0 = Clock::now();
@@ -239,6 +242,13 @@ int sub_sync_main(const std::string& out, const std::string& film, const std::st
   const subsync::Subtitle right = sub;
   if (jitter > 0) subsync::jitter_lines(sub, jitter, subsync::kFineMax);
 
+  // (1.5, 8/12) from here to the end the scratch files (the samples, the answer) are this helper's:
+  // the lock is held until it ends, so Cue's tidy at start never deletes them from under it
+  // (sub_sync_scratch.h). Another helper still at work (a Cue closing as a new one opens) is waited
+  // for; past kHelperWait nothing is touched, and the sync is tried again later. A lock Windows
+  // will not make: as before 1.5
+  subsync_scratch::Lock scratch;
+  if (scratch.made() && !scratch.take(subsync_scratch::kHelperWait)) return 4;
   EngineSound engine(film, out_w);
   TapSound tap(engine);
   const std::string pcm_out = option(options, "pcm-out");
@@ -399,8 +409,13 @@ bool SubSyncer::run_helper(const Job& job, Answer& a) {
   wchar_t exe[32768]{};
   const DWORD len = GetModuleFileNameW(nullptr, exe, 32768);
   if (!len || len >= 32768) return false;
-  const std::wstring result = folder_ + L"\\sub-sync.tmp";
-  const std::wstring copy = folder_ + L"\\sub-sync-copy-" + std::to_wstring(job.id);
+  const std::wstring result = folder_ + L"\\" + widen(subsync::kScratch);
+  // (1.5, 8/12) a name never used before (subsync::copy_stem: the session's number alone repeated
+  // from one start to the next, and a film opened with another one's lines)
+  FILETIME ft{};
+  GetSystemTimePreciseAsFileTime(&ft);
+  const uint64_t moment = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+  const std::wstring copy = folder_ + L"\\" + widen(subsync::copy_stem(moment, GetCurrentProcessId(), job.id));
   DeleteFileW(result.c_str());
   wchar_t dur[64];
   std::swprintf(dur, 64, L"%.3f", job.film_seconds);
@@ -410,10 +425,7 @@ bool SubSyncer::run_helper(const Job& job, Answer& a) {
   STARTUPINFOW si{sizeof si};
   si.dwFlags = STARTF_FORCEOFFFEEDBACK;  // no spinning "working in background" pointer
   PROCESS_INFORMATION pi{};
-  HANDLE jobh = CreateJobObjectW(nullptr, nullptr);
-  JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
-  li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-  if (jobh) SetInformationJobObject(jobh, JobObjectExtendedLimitInformation, &li, sizeof li);
+  HANDLE jobh = helper_job::create();  // (ends with Cue; one process, no clipboard: helper_job.h)
   if (!CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED | IDLE_PRIORITY_CLASS,
                       nullptr, nullptr, &si, &pi)) {
     if (jobh) CloseHandle(jobh);
@@ -452,6 +464,7 @@ bool SubSyncer::run_helper(const Job& job, Answer& a) {
   if (jobh) CloseHandle(jobh);
   const std::string text = code == 0 || code == 2 ? read_file(result) : std::string();
   DeleteFileW(result.c_str());
+  a.code = (int)code;
   if (!subsync::decode(text, a.outcome)) return false;
   const size_t at = text.find("\ncopy=");
   if (at != std::string::npos) {
@@ -461,9 +474,15 @@ bool SubSyncer::run_helper(const Job& job, Answer& a) {
   return true;
 }
 
+// (1.5, stability) started as Cue's other short workers are (core/detached_thread.h: never through
+// std::thread's detach, the MinGW thread library's rare crash at a worker's start), and nothing
+// of it can end Cue: a worker Windows will not make, or one that fails, only leaves the copies
+// for the next start
 void SubSyncer::tidy(std::vector<std::string> keep) {
   const std::wstring folder = folder_;
-  std::thread([folder, keep = std::move(keep)] {
+  try {
+  start_detached([folder, keep = std::move(keep)]() noexcept {
+    try {
     SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
     std::vector<subsync::FoundCopy> found;
     std::error_code ec;
@@ -478,7 +497,14 @@ void SubSyncer::tidy(std::vector<std::string> keep) {
       found.push_back(f);
     }
     for (const std::string& p : subsync::copies_to_delete(found, keep)) DeleteFileW(widen(p).c_str());
-  }).detach();
+    // (1.5, 8/12) and what a helper ended in the middle left (a film or Cue closed while it listened:
+    // its samples, ~200 kB), only while no helper works, of this Cue or another (sub_sync_scratch.h)
+    subsync_scratch::clear_leftovers(folder);
+    } catch (...) {
+    }
+  });
+  } catch (...) {
+  }
 }
 
 void SubSyncer::run() {

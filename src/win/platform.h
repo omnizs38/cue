@@ -34,7 +34,8 @@ void show_in_folder(const std::wstring& file);  // Explorer opens its folder wit
 // the remote's shared folders: pick one, name one the way Explorer does ("Vídeos"), and the
 // usual places (Videos, Downloads, Desktop) wherever this person keeps them
 bool remote_path_allowed(const std::string& root, const std::string& path);
-std::string pick_folder_dialog(HWND owner);
+// title: the window's own (empty: "adicionar pasta", the list's and the phone's "+ pasta")
+std::string pick_folder_dialog(HWND owner, const std::string& title = {});
 // (1.4.2, "mostrar na tela inicial" off) Windows' dialogs keep what was chosen in Windows' own recent
 // items (Quick Access) unless told not to: false tells them, for every dialog from now on
 void dialogs_add_to_recent(bool on);

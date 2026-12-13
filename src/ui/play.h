@@ -9,6 +9,7 @@
 #include "../core/audio_mode.h"
 #include "../core/cover_turn.h"
 #include "../core/model.h"
+#include "../core/picture_adjust.h"
 #include "../core/skip_parts.h"
 #include "../core/media_info.h"
 #include "../core/subtitle_selection.h"
@@ -16,7 +17,6 @@
 #include "queue_view.h"
 #include "chrome.h"
 #include "gfx.h"
-#include "scene_contrast.h"
 #include "blur_cloud.h"
 
 struct PlayInput {
@@ -29,6 +29,10 @@ struct PlayInput {
   // (1.4.2, Biel 26/11) the smallest pixel the home's Settings, a sheet across, may take before it
   // turns into a column instead: the smallest interface size's, on this screen (0: no floor)
   double home_floor_s = 0;
+  // (1.5, Biel 8/12) the small and the standard interface sizes: from 2 up, whole art px only
+  // (whole_size in ui_scale.h), in the menus and lists that step down from the interface's own
+  // scale and in the words music sets larger than the type, as in the bar
+  bool whole_px = false;
   bool paused = false;
   bool audio_only = false;
   double time = 0, dur = 0, volume = 100;
@@ -55,21 +59,26 @@ struct PlayInput {
   int sub_sync_phase = 0;        // 0 nothing to say, 1 listening, 2 set by the automatic one, 3 not sure (shown as 0)
   double sub_sync_since = 0;     // listening since (the clock given to tick): the light in "auto" runs from it
   SubStyle style, default_style;
+  // (1.5, 7/12) the film's picture: its light, contrast, colour and detail, in steps (0: as the
+  // file is; picture_adjust.h). "usar como padrão" makes it every film's start; this film keeps its own
+  using Picture = PictureSteps;
+  Picture picture, picture_default;
+  bool picture_compare = false;  // the original shown while the header's button is held
+  bool picture_detail = true;    // the detail can be drawn (a graphics card: DeviceTier::picture_detail)
   SubKind kind = SubKind::None;  // kind of the selected subtitle track
   int sub_lines = 1, sub_chars = 28;
   bool sub_shown = false;  // a subtitle line is on screen right now
   // the lines on screen right now (from the engine); laid out like libass to know where they are
   std::vector<std::string> sub_text;
   double speed = 1.0;
-  int ui_scale = 2;         // -1 small, 2 medium (default), 0 large, 1 larger
+  int ui_scale = 2;         // -1 small, 2 medium (default), 0 large, 3 larger (as Store keeps it: ui_scale.h)
   bool controls_free = false;
-  SceneGrid scene;
-  uint64_t scene_revision = 0;
   bool ambient = true;
   double ambient_strength = 0.15;  // 0.05..1, starts soft
   Rgb accent{255, 255, 255};  // atmosphere of the film (already smoothed); white when unknown
   double accent_k = 0;        // 0 = neutral, 1 = full accent
   InfoFields file_info;
+  FileCard file_card;  // (1.5, 8/12) the same, as the page shows it now (media_info.h)
   // updates: "" when there is nothing to say; otherwise what the row should read
   std::string update_label;    // "check for updates", "update to 1.2", "downloading 42%"
   bool update_ready = false;   // a newer version is known: the More menu shows it too
@@ -84,6 +93,10 @@ struct PlayInput {
   using QueueItem = QueueEntry;
   std::vector<QueueItem> queue;
   uint64_t queue_revision=0;
+  // (1.5, 10/12) the item that "next" (and auto-play) goes to, as the app picks it: with shuffle
+  // on, the shuffle's pick, not the row under the playing one (the list said "proximo" on the row
+  // below while N played another song); 0: none; -1: not told (the row under the playing one)
+  int64_t queue_next_id=-1;
   bool queue_active=false;
   bool has_next = false;
   bool has_prev = false;  // an explicit queue has an entry before the playing one
@@ -108,6 +121,28 @@ struct PlayInput {
   bool mini_player = false;      // the window is the mini player (small, in a corner, on top)
   bool smooth_available = false; // the film's frame rate does not match the screen's: smoothing helps
   bool smooth_motion = false;    // blend frames at their changes (no judder on pans), a choice (off by default)
+  bool even_volume = false;      // films: loud sounds held down, the voice forward (the audio menu, 1.5)
+  int even_where = 0;            // (1.5, 7/12) where it acts: EvenWhere (audio_mode.h), 0 "smart"
+  bool auto_next = true;         // (1.5, GitHub #25) a film's next episode starts by itself (the queue's switch)
+  // (1.5) subtitles found online (the subtitle menu's "online", the author's choice A, 30/11)
+  bool online_available = false;  // this film can look (a build with the service's key, a file on this PC)
+  bool online_auto = false;       // "automático": looks on its own (after the person's first yes)
+  enum class OnlineState { Idle, Searching, Found, None, Limit, Offline, Busy };
+  OnlineState online_state = OnlineState::Idle;
+  struct OnlineVersion {
+    std::string label;  // "WEB · 1080p" (sub_fetch::shown); empty: "versão {n}"
+    int number = 0;
+    int tag = 0;        // sub_fetch::Tag: 0 nothing, 1 your file, 2 most downloaded, 3 AI
+    bool hearing = false, chosen = false;
+  };
+  std::vector<OnlineVersion> online;  // the versions found for this film, best first
+  // (1.5) the person's own OpenSubtitles account (sub_account.h; the service's terms, 1/12)
+  std::string account_name;     // signed in as (empty: not signed in)
+  bool online_limit = false;    // the day's downloads without an account used: the page offers the account
+  enum class AccountState { Idle, Working, Refused, Offline, Wait, Email, Busy };
+  AccountState account_state = AccountState::Idle;
+  int account_wait_s = 0;       // with Wait: seconds before the next try (after refusals in a row)
+  bool caps_lock = false;       // (1.5, Biel 5/12) Caps Lock on: the account page says so under the password
   bool chapters_on = true;       // chapters shown and used (Settings; when off, `chapters` stays empty)
   std::string music_title, music_artist;
   // who alone, without the album (music_artist reads "artist · album" when the file names both):
@@ -157,7 +192,24 @@ enum class PA {
   SubSyncNow,        // the `a` key: this film's subtitle now
   SubSyncUndo,       // the notice's "desfazer": the delay from before
   SubSyncCancel,     // Esc on the line while it listens
-  SubSyncLook        // the subtitle menu opened with "sincronia automática" on: a track never checked is checked now (and seen at work)
+  SubSyncLook,       // the subtitle menu opened with "sincronia automática" on: a track never checked is checked now (and seen at work)
+  EvenVolume,        // (1.5) v: 0 off, 1 on: films' loud sounds held down, the voice forward
+  EvenWhere,         // (1.5, 7/12) v: where it acts (EvenWhere: 0 smart, 1 films and music, 2 films, 3 music)
+  OnlineAuto,        // (1.5) v: 0 off, 1 on: subtitles looked for online on their own (the notice's "buscar" too, and a look now)
+  OnlinePick,        // (1.5) v: which of in.online
+  OnlineSearch,      // (1.5) "buscar de novo"
+  SeekScrubExact,    // (1.5) v: the exact frame under the hand while it drags slowly or rests (Biel, 30/11)
+  AutoNext,          // (1.5) v: 0 a film's next episode waits for the person, 1 it starts by itself
+  OpenOpenSubtitles, // (1.5) the online page's credit: the service's site (its terms ask for the link)
+  AccountLogin,      // (1.5) "entrar": the app takes the name and the password (take_login)
+  AccountLogout,     // (1.5) "sair"
+  OpenSignUp,        // (1.5) "criar uma conta": the service's site
+  FrameStep,         // (1.5) v: +1 the next frame, -1 the one before (pauses; the engine's frame step)
+  Picture,           // (1.5) id: which (0 light, 1 contrast, 2 colour, 3 detail) | PlayView::kPictureLive while
+                     // the hand is on its slider; v: its level (between steps while held, a whole step after)
+  PictureDefault,    // (1.5) "usar como padrão": this film's picture is every film's start
+  PictureCompare,    // (1.5) v: 1 the original while the header's button is held, 0 back
+  OpenDonate         // (1.5, 13/12) "doar um café": buymeacoffee.com/tinypeep
 };
 struct PlayAction { PA a; double v = 0; int64_t id = 0; };
 
@@ -194,9 +246,15 @@ class PlayView {
     if (bs <= 0 || bs >= ss) return ss;
     // Portrait controls already have the approved size. Keep their menus at that size too;
     // averaging with the landscape scale made the More sheet one half-step too small.
-    const double fit = std::floor(w_ * 0.80 / 230.0 * 2) / 2;
+    const double fit = px_floor(w_ * 0.80 / 230.0);
     return std::max(1.0, std::min(ss, std::max(bs, fit)));
   }
+  // (1.5, Biel 8/12) a scale on the art grid: half steps, or whole ones from 2 up (in.whole_px)
+  double px_floor(double v) const { return in.whole_px && v >= 2 ? std::floor(v + 1e-9) : std::floor(v * 2) / 2; }
+  // (Biel 9/12: "ficou gigante") a size music sets larger than the type that falls on a half step
+  // goes down, as the bar's raises do (4.5 -> 4); otherwise the nearer whole one
+  double px_round(double v) const { return in.whole_px && v >= 2 ? std::ceil(v - 0.5 - 1e-9) : std::round(v * 2) / 2; }
+  double px_down(double v) const { return in.whole_px && v > 2 ? std::max(2.0, std::ceil(v - 1 - 1e-9)) : std::max(1.0, v - 0.5); }
 
   void changed(double now);   // App updated `in`
   void reset(double now);     // new file
@@ -246,15 +304,57 @@ class PlayView {
   // what comes next, at the top (a film's last seconds). counting: it starts by itself when the
   // film ends, and a line along the notice's foot runs out with the film's time left (1.4.1)
   void next_notice(const std::string& label, double now, bool counting = false);
+  static constexpr int64_t kPictureLive = 0x100;  // (1.5) PA::Picture: the slider is still under the hand
   static constexpr double kNextCount = 10;  // the seconds the line counts (the notice shows from there)
   void toast_folder(const std::string& text, double now);
   // a notice with an action after a divider: `action` in words, or (empty) the undo arrow
   void toast_action(const std::string& text, const std::string& action, double now);
+  // (1.5) the first time a film has no subtitle in the person's language: "legenda em português? | buscar"
+  void online_ask(double now);
+  // (1.5) a version found online as its row says it: "WEB · 1080p" ("versão 3" without one; the word
+  // for the deaf when two are alike), and its word at the right ("seu arquivo", "mais baixada")
+  // (7/12: the phone's online page says them the same way)
+  std::string online_label(size_t i) const;
+  std::string online_word(size_t i) const;
+  // (1.5) the person's own OpenSubtitles account (sub_account.h). Its page has two fields; while one
+  // has the keyboard, typing() is true and the app sends it the keys instead of the player's
+  // shortcuts. The password lives here only until "entrar" (take_login moves it out) and is wiped
+  // when the page is left any way at all; it is never put in a row, only counted as dots
+  bool typing() const { return panel_ == Panel::Account && login_focus_ >= 0; }
+  void type_text(const std::string& utf8, double now);           // typed or pasted: one line, no control characters, capped
+  void type_key(const std::string& k, bool shift, double now);  // "back", "ctrl-back", "delete", "select-all", "tab", "enter", "esc"
+  // (1.5) "entrar": the name and password go to the app (an e-mail address too: refused, the page
+  // says to use the username, App::account_answer; a username with "@" still gets in)
+  void try_login();
+  void take_login(std::string& name, std::string& password);    // "entrar": both moved out (the view keeps the name to show)
+  void open_account(double now);   // the account's page (the day's-limit notice's "entrar")
+  void limit_notice(bool again, double now);  // "limite de hoje atingido" (again: "entre de novo na sua conta") with "entrar"
+  void wipe_password();
+  int password_length() const;      // in characters (the dots), for the tests
+  const std::string& login_name() const { return login_name_; }
+  bool panel_is_account() const { return panel_ == Panel::Account; }
+  void back_to_online(double now) { open_panel(Panel::Online, panel_btn_, now); }  // (signed in: the versions again)
   static constexpr int kListRows = 10;  // the subtitles' and chapters' lists: rows in view at most
+  static constexpr int kOnlineRows = 5;  // (1.5, 5/12) the online versions: in view at most, the rest scrolls
   // "manual" <-> "auto": the old word's letters go in kTagOut, the new one's come in kTagIn (just
   // after), each letter kTagStagger after the one before
   static constexpr double kTagOut = 0.16, kTagIn = 0.30, kTagStagger = 0.025;
   static constexpr double kShimmer = 1.6;  // listening: the seconds the light takes through the word "auto"
+  static constexpr double kSyncSignalAfter = 2.0;  // (1.5) listening this long with the menu closed: the sign
+  bool sync_signal_on(double now) const;  // the sign is due now (shown on the bar's CC button while the bar is in view)
+  // the listening ended (App): the light just stops (1.5, 8/12: no "CC ✓" any more; a notice in
+  // words, when one is due, is the app's: App::sub_notice)
+  void sync_signal_end(double now);
+  // (1.5) words at work (the sync listening, subtitles being looked for online): a light runs through them
+  void shimmer_text(Canvas& c, const std::string& label, int x, int y, double s, double since, Rgb base);
+  double online_since_ = -1;  // (1.5) when the look online started (its light runs from there)
+  bool online_working() const { return in.online_state == PlayInput::OnlineState::Searching && !reduce_motion(); }
+  // (1.5, Biel 5/12) signing in: "entrando…" runs its light, as "procurando" does
+  double login_since_ = -1;
+  // (1.5, Biel 5/12: "ao clicar em capslock ele não aparece imediatamente") the key's state from
+  // Windows: the account page's rows are rebuilt at once, not at the next letter
+  void set_caps_lock(bool on, double now);
+  bool login_working() const { return panel_ == Panel::Account && in.account_state == PlayInput::AccountState::Working && !reduce_motion(); }
   // the sound changed language: its name turns over letter by letter, like a departures board
   void announce_audio(double now);
   void activity(double now);
@@ -324,14 +424,27 @@ class PlayView {
   bool music_list_beside() const;     // Centre: the album's list open in the right half
   double centre_words_gap() const;
   Rect subtitle_rect() const { return sub_rect(); }  // where the subtitle sits on screen (client px)
-  void toggle_sync_mode();
+  void toggle_sync_mode(double now);
   void toggle_loop(double now);
   void begin_sub_edit(double now);  // a subtitle drag starts: pause + grey, controls step aside
   bool dragging() const;  // a button is held on a control
   bool win_dragging() const { return win_drag_; }  // UI must stay (scrubbing, panel, dragging...)
   void handoff_window_drag(double now); // clear gesture before Windows takes over its move loop
   void set_double_click_time(double seconds) { double_click_time_ = std::clamp(seconds, 0.1, 5.0); }
-  void cancel_queue_gesture() { cc_drag_=false;if(queue_open())queue_view_.cancel();panel_dirty_=true; }
+  // (1.5, 12/12) the file under a held button is let go (a song ends while the timeline is held:
+  // Biel's PC, a click at 95%). The release goes to the engine's window that is leaving and never
+  // arrives, and a song that follows a song keeps the interface: the timeline stayed held, every move
+  // of the mouse seeking the next songs. The gesture ends here, as if the button had come up where
+  // the pointer is, except the timeline (its press belonged to the song that left: no jump in the
+  // next one) and a click still waiting for its release (dropped)
+  void drop_gesture(double now);
+  // (1.5, 12/12) the button is up but its release never came (any other way it can be lost): the
+  // release, where the pointer last was while held
+  void release_lost(double now);
+  void cancel_queue_gesture() { cc_drag_=false;if(queue_open())queue_view_.cancel();pic_release();panel_dirty_=true; }
+  // (1.5) the press taken away (another window, a menu of Windows'): a picture's slider settles on
+  // its step and the held original lets go, as if the button had been released
+  void pic_release();
   bool queue_open() const { return panel_ == Panel::Queue; }
   // Files dragged over the window while music plays: the list opens and invites the drop (and
   // closes again if they leave without being dropped). Films keep their own drop behaviour.
@@ -343,13 +456,13 @@ class PlayView {
   void queue_thumbnail(uint32_t id,const std::vector<uint32_t>& pixels) { queue_view_.thumbnail(id,pixels);panel_dirty_=true; }
   bool panel_open() const { return panel_ != Panel::None; }
   bool dock_visible() const { return vis_.v > 0; }
-  BlurCloud blur_cloud() const { return {dock_rect(), (mini_row_ ? 1.0 : style_mix_) * ease_out(vis_.v) * ease_out(viewport_vis_.v) * (1 - ease_out(edit_.x))}; }
+  BlurCloud blur_cloud() const { return {dock_rect(), (mini_row_ ? 1.0 : style_mix_) * ease_out(vis_.v) * ease_out(viewport_vis_.v) * (1 - ease_out(edit_.x)) * (1 - ease_out(std::clamp(solo_.x, 0.0, 1.0)))}; }
   // something of the UI is on screen or about to change (otherwise playback updates draw nothing)
   bool needs_frame() const {
     if (!cov_rx_.settled() || !cov_ry_.settled() || (cov_k_ > 0 && !cov_hot_) || music_vis_.v != music_vis_.target) return true;
     if (!list_k_.settled() || !music_w_motion_.settled()) return true;
     if (next_vis_.v != (next_wanted() ? 1.0 : 0.0) || !next_drop_.settled()) return true;
-    if (vis_.v > 0 || vis_.target > 0 || pvis_.v > 0 || edit_.x > 0 || edit_.target > 0 || iris_ != 0 || sub_settling_ || dragging() || pending_click_ != P_NONE) return true;
+    if (vis_.v > 0 || vis_.target > 0 || pvis_.v > 0 || edit_.x > 0 || edit_.target > 0 || solo_.x > 0 || solo_.target > 0 || iris_ != 0 || sub_settling_ || dragging() || pending_click_ != P_NONE) return true;
     for (auto& L : layers) if (L.dirty) return true;
     if (skip_alpha_ > 0 || (skip_i_ >= 0 && last_now_ - skip_t0_ < kSkipFirst + 0.4)) return true;  // (while it shows: its line moves)  // "skip intro" coming or going
     return !toast_text_.empty() || last_now_ - flash_t0_ < 0.9;
@@ -366,9 +479,10 @@ class PlayView {
  private:
   enum Btn { B_NONE = 0, B_VOL, B_VOLBAR, B_REW, B_PLAY, B_FWD, B_CC, B_AUDIO, B_FS, B_MORE, B_TIMELINE, B_DOCKBG, B_SPEED, B_TIME, B_LOOP, B_QUEUE, B_NEXT, B_PREV, B_EXPAND, B_MINI, B_SHUFFLE, B_COUNT };
   enum class Panel { None, CC, Style, Audio, AudioMix, More, Speed, Context, About, FileInfo, Language, Queue, Keys, Volume, Interface, Settings,
-                     SubMini, Chapters, VideoSet, MusicSet };  // VideoSet, MusicSet: Settings' pages for films and for music; SubMini: the film's mini player's subtitles (a few rows: on, which, how big)
+                     SubMini, Chapters, VideoSet, MusicSet, Online, Account, Picture, EvenVol };  // EvenVol (1.5, 7/12): where "volume equilibrado" acts  // Account (1.5): the OpenSubtitles account's page  // (1.5) Online: the versions of a subtitle found online  // VideoSet, MusicSet: Settings' pages for films and for music; SubMini: the film's mini player's subtitles (a few rows: on, which, how big)
   enum class RK { Header, Option, Action, Submenu, Slider, Fonts, Stepper, Segmented, Hint, Separator, Links, Toggle,
-                  SpeedBar, Chips, Brand, Credit, Profile, Info, CloseHeader, Contacts, Keys, Tools, VSlider, Preview, Picker, Sample };
+                  SpeedBar, Chips, Brand, Credit, Profile, Info, CloseHeader, Contacts, Keys, Tools, VSlider, Preview, Picker, Sample,
+                  Field, Badges };  // Field (1.5): a line to type in (the account's name and password); Badges (8/12): the file's words at a glance
   enum RowId {
     R_NONE, R_SUB_TOGGLE, R_SUB_TRACK, R_ADD_SUB, R_STYLE, R_DELAY, R_BACK, R_FONTS, R_SIZE, R_TEXT, R_BG, R_OUTLINE, R_LINEGAP, R_TRACK,
     R_ASS, R_LINKS, R_AUDIO_TRACK, R_AUDIO_MIX, R_AUDIO_MIX_TRACK, R_AUDIO_MIX_ALL, R_BACK_AUDIO, R_STYLE_RESET, R_OPEN, R_CLOSE, R_SPEED, R_SPEED_OPT, R_BACK_MORE, R_UISCALE, R_AMBIENT,
@@ -378,7 +492,14 @@ class PlayView {
     R_VOLUME, R_MUTE, R_OVF_LOOP, R_OVF_CC, R_OVF_AUDIO, R_MINI, R_SMOOTH, R_TOOLS, R_INTERFACE,
     R_SETTINGS, R_BACK_SETTINGS, R_PREVIEW, R_SUB_PICK, R_SUB_SIZE, R_ADD_AUDIO, R_CHAPTERS, R_CHAPTER, R_CHAPTERS_ON,
     R_VIDEO_SET, R_MUSIC_SET, R_HOME_COVERS,
-    R_SUB_SYNC_AUTO  // (1.4.2) "sincronia automática": on, the Cue keeps the timing; off, the delay's row
+    R_SUB_SYNC_AUTO,  // (1.4.2) "sincronia automática": on, the Cue keeps the timing; off, the delay's row
+    R_EVEN_VOLUME,    // (1.5) "volume equilibrado": films' loud sounds held down, the voice forward
+    R_EVEN_WHERE, R_BACK_EVEN, R_EVEN_NOTE,  // (1.5, 7/12) its page: where it acts, back, what that choice does
+    R_ONLINE, R_ONLINE_AUTO, R_ONLINE_PICK, R_ONLINE_AGAIN, R_BACK_CC, R_ONLINE_LOOKING,  // (1.5) subtitles found online
+    R_ONLINE_CREDIT,  // (1.5) "legendas do OpenSubtitles.com" (the service's terms, 1/12)
+    R_ACCOUNT_OPEN, R_ACCOUNT_OUT, R_BACK_ONLINE, R_LOGIN_NAME, R_LOGIN_PASS, R_LOGIN_GO, R_LOGIN_SIGNUP, R_LOGIN_CAPS, R_LOGIN_MSG,
+    R_DONATE,  // (1.5, 13/12) "doar um café"
+    R_PICTURE, R_PIC_BRIGHT, R_PIC_CONTRAST, R_PIC_COLOR, R_PIC_SHARP, R_PIC_LINKS  // (1.5) the film's picture  // (1.5) the account
   };
   struct Row {
     RK k;
@@ -406,8 +527,11 @@ class PlayView {
     struct KeyHalf { std::string label; std::vector<std::string> caps; bool section = false; } kh;
     int kcol = 0;  // its column
   };
+  void even_row(Row* ev);  // (1.5) "volume equilibrado"'s switch, and its word on a clip
   int keys_cols_ = 2, keys_col_w_ = 0;  // the shortcut sheet: columns, and each one's width (art px)
   bool keys_compact_ = false;
+  bool keys_fit_ = true;  // (1.5, QA) the whole sheet fits the window (the song's strip at its lowest does not)
+  bool keys_fit_now();     // measured as build_keys lays it out, without opening it
   double keys_s_ = 2;  // its own scale: a small window gets the whole sheet, a little smaller
   void build_keys();
   static int key_cap_w(const std::string& cap);  // art px
@@ -421,7 +545,12 @@ class PlayView {
   int w_ = 0, h_ = 0; double s_ = 2, base_s_ = 0;
   std::vector<PlayAction> acts_;
   void act(PA a, double v = 0, int64_t id = 0) {
-    if (a == PA::SeekRel || a == PA::SeekAbs || a == PA::SeekAbsExact) chap_seek_t_ = -1;  // (a chapter step sets it again after)
+    if (a == PA::SeekRel || a == PA::SeekAbs || a == PA::SeekAbsExact || a == PA::SeekScrubExact) {
+      chap_seek_t_ = -1;  // (a chapter step sets it again after)
+      // (1.5, 11/12) the chapter's note leaves with any other jump: after Shift+→ it still said
+      // "capítulo 1 · Abertura" over the end of the film (a chapter step puts its own after)
+      if (toast_chapter_) { toast_chapter_ = false; toast_text_.clear(); toast_alpha_ = 0; toast_dirty_ = true; }
+    }
     acts_.push_back({a, v, id});
   }
 
@@ -446,11 +575,14 @@ class PlayView {
   uint64_t dock_revision_ = 0;
   std::string panel_sig_;
   int info_label_w_ = 68;    // "about file": the label column fits the longest label (art px)
+  static constexpr int kInfoSign = 11;  // (1.5) the card's lines: the sign's room before the label (art px)
   bool about_compact_ = false, about_retry_ = false;  // "about Cue" in a window shorter than the card
   Spring morph_{26, 1.0, 0.01};  // 0 = play, 1 = pause
   // moving the subtitle: the video pauses and turns grey, the controls step aside (0..1)
   Spring edit_ = Spring::rd(0.26, 1.0, 0.004);
-  bool edit_resume_dock_ = false;
+  // (1.5) a picture's slider held: the rest of the panel, the bar and the back arrow step aside and
+  // the slider stays over the film alone, in its place (0..1)
+  Spring solo_ = Spring::rd(0.22, 1.0, 0.004);
   Spring rise_{34, 1.0, 0.01};  // dock entrance, art px (soft overshoot)
   double last_vis_target_ = 0;
   std::array<double, B_COUNT> hov_{};  // hover fade per dock button
@@ -573,6 +705,11 @@ private:
   double card_dock_x_ = 0, card_dock_y_ = 0, card_rows_[3] = {0, 0, 0}, card_time_x_ = -1;
   int card_words_y_ = 0, card_words_h_ = 0;  // the card's words: the room they are centred in (px)
   int card_list_bottom_ = 0;       // the card's list ends here (px): above its timeline
+  // (1.5, 9/12) the song's mini player: one block centred on the cover's height, laid out on its
+  // words as last drawn (their height and where the title's capitals start, px) and placed with
+  // their foot this far down (art px); laid out again when they change
+  int card_words_px_ = 0, card_cap_px_ = 0, layout_card_words_ = -1, layout_card_cap_ = -1;
+  double card_words_foot_ = 0;
   double stack_words_h() const;
   void stack_place(double& x, double& y) const;
   bool music_compact_ = false;     // music in a reduced window: previous, play, next and the timeline
@@ -667,6 +804,12 @@ private:
   int scrub_x0_ = 0;
   bool scrub_live_ = false;
   double scrub_sent_ = -1;
+  // (1.5, Biel 30/11: "dando umas puladinhas") a fast hand gets quick keyframe pictures; a slow
+  // one, or one resting, the exact frame under it (kScrubExactSpeed: the interface's pixels a second,
+  // the hand's own speed whatever the film's length)
+  static constexpr double kScrubExactSpeed = 120, kScrubRest = 0.09;
+  double scrub_moved_at_ = -1, scrub_prev_now_ = 0, scrub_speed_ = 0, scrub_exact_sent_ = -1;
+  int scrub_prev_x_ = 0;
   int mx_ = -1, my_ = -1;
   double last_click_t_ = -10;
   int last_click_x_ = 0, last_click_y_ = 0;
@@ -676,15 +819,41 @@ private:
   bool click_toggled_ = false;     // the first click of a possible double click paused or played  // this press only brought the window forward
   bool second_click_ = false;
   bool click_was_paused_ = false;
+  double click_at_ = 0;  // where the film was at a click on the picture (a double click goes back there)
   void commit_click();
 
   // panel
   Panel panel_ = Panel::None;
   int panel_btn_ = B_NONE;
+  int panel_own_btn_ = B_NONE;  // (1.5) the bar's button the open menu belongs to, even while it hangs from "..."
   std::vector<Row> rows_;
   int pw_ = 0, ph_ = 0;
   int phover_ = -1, ppart_ = -1, pfocus_ = -1;
   int slider_row_ = -1;
+  // (1.5) the film's picture ("imagem"). A slider pressed: it stays alone over the film once the
+  // hand moves it or holds it a moment (a plain click leaves the panel as it is); the last one held
+  // is kept while the panel comes back
+  int pic_solo_ = 0, pic_solo_last_ = 0;
+  int pic_press_ = 0, pic_press_x_ = 0;
+  double pic_press_t_ = 0;
+  // each slider's handle, in steps: under the hand it follows the pointer; a key, a click on the
+  // track or "restaurar padrão" make it glide to the new step (the film's picture glides with it)
+  Spring pic_knob_[4] = {Spring::rd(0.22, 1.0, 0.003), Spring::rd(0.22, 1.0, 0.003), Spring::rd(0.22, 1.0, 0.003),
+                         Spring::rd(0.22, 1.0, 0.003)};
+  bool pic_knob_live_[4] = {false, false, false, false};
+  Spring cmp_k_ = Spring::rd(0.18, 1.0, 0.004);  // the header's button held: its title turns to "original" (0..1)
+  bool pic_undo_ok_ = false;  // right after "restaurar padrão": "desfazer" in its place, as the style's
+  PlayInput::Picture pic_undo_, pic_undo_target_;
+  Canvas solo_canvas_;  // the held slider's own panel, while the whole one fades into it
+  double pic_tip_since_ = -1;  // the pointer on the header's button since (its "segure para ver o original")
+  static int pic_which(int row_id) { return row_id == R_PIC_BRIGHT ? 0 : row_id == R_PIC_CONTRAST ? 1 : row_id == R_PIC_COLOR ? 2 : 3; }
+  static bool pic_row(int row_id) { return row_id == R_PIC_BRIGHT || row_id == R_PIC_CONTRAST || row_id == R_PIC_COLOR || row_id == R_PIC_SHARP; }
+  int pic_solo_index() const;
+  double pic_solo_k() const;
+  Rect pic_solo_frame() const;
+  void pic_reset(double now);
+  void pic_send_all();
+  void render_panel_rows(Canvas& c, int only);
   Fade pvis_{0, 0, 0.12, 0.10};
   Spring prise_ = Spring::rd(0.36, 0.8, 0.03);  // panel entrance, art px
   // the music cover under the pointer: its turn in degrees (a soft spring, a touch of overshoot)
@@ -701,7 +870,6 @@ private:
   bool film_mini() const { return in.mini_player && !in.audio_only && !in.fullscreen;
   }
   Fade music_vis_{0, 0, 0.22, 0.18};
-  double music_dock_ = 0;    // the captions step back while the bar covers them
   // music: "up next" at the top as the song ends: it drops in on a spring and fades
   Fade next_vis_{0, 0, 0.20, 0.24};
   Spring next_drop_ = Spring::rd(0.42, 0.78, 0.05);
@@ -767,8 +935,14 @@ private:
 
   // The two long lists, the subtitle tracks and a film's chapters, scroll inside the menu; only
   // their rows move, the rows around them stay where they are.
-  bool list_panel() const { return panel_ == Panel::CC || panel_ == Panel::Chapters; }
-  RowId list_row() const { return panel_ == Panel::Chapters ? R_CHAPTER : R_SUB_TRACK; }
+  // (1.5, Biel 5/12) the online versions scroll too: nine of them made the menu so tall that, on a
+  // wide window, its pixels stepped down and it looked smaller than the others
+  // (in a window too small for its list and its other rows above the bar, the online menu is laid
+  // out as before 5/12, its rows smaller: online_list_ off)
+  bool online_list_ = true;
+  bool list_panel() const { return panel_ == Panel::CC || panel_ == Panel::Chapters || (panel_ == Panel::Online && online_list_); }
+  RowId list_row() const { return panel_ == Panel::Chapters ? R_CHAPTER : panel_ == Panel::Online ? R_ONLINE_PICK : R_SUB_TRACK; }
+  int list_rows_max() const { return panel_ == Panel::Online ? kOnlineRows : kListRows; }
   // chapters: Page Up / Page Down step through them; a press before the last one's jump has
   // landed counts from where that jump goes (in.time still says where the film was)
   double chap_seek_t_ = -1, chap_seek_at_ = -1e9;
@@ -784,7 +958,7 @@ private:
   Spring cc_scroll_{40,1,.05};
   bool cc_drag_=false;
   double cc_grab_=0;
-  void layout_sub_list();
+  bool layout_sub_list();  // false: the online menu's list doesn't fit (laid out as the other menus)
   void render_sub_list();
   void sub_scrollbar();
   double cc_scroll_max() const;
@@ -815,6 +989,23 @@ private:
   std::string toast_btn_label_;  // the button's words (toast_action), else its picture
   bool toast_btn_undo_ = false;  // the button is the undo arrow
   bool toast_sync_ = false;      // the button undoes the subtitle's sync (toast_action)
+  bool toast_online_ = false;    // (1.5) the button says yes to subtitles found online (online_ask)
+  bool toast_account_ = false;   // (1.5) the button opens the account's page (limit_notice)
+  std::string login_name_, login_pass_;  // (1.5) the account page's fields (the password: wiped on leaving)
+  int login_focus_ = 0;                  // 0 the name, 1 the password, -1 neither
+  // (1.5, Biel 5/12: "ctrl+a pra selecionar tudo e apagar a senha") the field with the keyboard is
+  // selected whole: the next letter replaces it, backspace or delete empties it
+  bool login_all_ = false;
+  // (1.5, Biel 6/12, the login's good practices) the password shown as typed, by the eye in its field;
+  // hidden again each time the page opens
+  bool login_show_ = false;
+  // (the password field's own marks, at its right end: Caps Lock when on, then the eye; the eye's
+  // cell is the field's clickable part)
+  int pass_marks_w() const;
+  // (1.5, Biel 5/12: "não dá a entender que ele tá logando, porque ele apaga a senha") while signing
+  // in, the password field keeps showing as many dots as were sent (only the count: the password
+  // itself already went to the login and was wiped here), both fields locked until the answer
+  int sending_dots_ = 0;
   // the sync's word as last drawn, and the one it is turning from (render_panel)
   std::string tag_shown_, tag_from_;
   Rgb tag_shown_ink_{}, tag_from_ink_{};
@@ -845,6 +1036,11 @@ private:
   // the notice of a film resumed ("▸ 12:34"): with the pointer on it, it reads "from the start"
   // and a click (or Home while it shows) goes back to 0:00, with the same dark passage as a skip
   bool toast_resume_ = false;
+  bool toast_chapter_ = false;  // the note is a chapter step's (Page Up / Page Down)
+  // (1.5, Biel 3/12, his option 1) the subtitle sync at work with its menu closed: after
+  // kSyncSignalAfter s of listening the CC button on the bar carries the menu's light; a sure answer
+  // ends it in "CC ✓" (with the bar away too: the subtitle may have moved)
+  bool sync_signal_shown_ = false;  // the sign was due for this listening (its end says "CC ✓")
   void resume_from_start(double now);
 
   // "Skip intro": over the bar's right end while a part to skip plays. It shows for its first
@@ -860,7 +1056,6 @@ private:
   Rect skip_rect_{};             // window coords
   Canvas skip_base_;
   uint64_t skip_gen_ = 0;
-  int skip_step_ = 0, skip_drain_ = -1;  // the arrows' step and the line's length, as last drawn
   void update_skip(double now);  // which part plays, and the button's picture
   double skip_leave_t0_ = -10, skip_leave_a_ = 0;  // its click: when, and how visible it was
   bool skip_hit(int x, int y) const { return skip_i_ >= 0 && skip_alpha_ >= 0.5 && skip_rect_.w > 0 && skip_rect_.grow((int)s_).contains(x, y); }
@@ -877,12 +1072,12 @@ private:
   bool back_hot_ = false;
   std::string back_sig_;
   Rect back_rect() const;
+  int card_words_at() const;  // (the song's mini player's words' top: layout_dock, render)
   bool back_hit(int x, int y) const;
 
   // tooltip on the timeline
   bool tip_on_ = false;
   std::string tip_text_;
-  double tip_t_ = 0;
   Spring tipx_{55, 1.0, 0.3};    // the preview glides after the cursor, ~35 ms behind, no wobble
   Fade tipvis_{0, 0, 0.08, 0.09};
   std::string tip_ts_;           // last time shown, kept while it fades out
@@ -896,6 +1091,9 @@ private:
 
   // layout + helpers
   void layout_dock();
+  // layout_dock, then the bar sent to its new place (a song's small-window composition that steps
+  // aside for the list, or comes back, moves the controls)
+  void relayout_card_dock();
   Rect dock_rect() const;  // physical, current animated position
   void anchor_pos(DockAnchor a, double& x, double& y) const;
   void place_target(double& x, double& y) const;
@@ -916,7 +1114,7 @@ private:
   // Settings: what Cue keeps between files (the light, smoothing, the interface's size and
   // style, the language), each shown at work in a small picture at the top of the panel as the
   // pointer (or the keyboard) rests on it, with a line that says what it does
-  enum Demo { D_AMBIENT, D_SMOOTH, D_SIZE, D_BG, D_LANGUAGE, D_LOOK, D_COLOR, D_TILT, D_ABOUT, D_CHAPTERS, D_VIDEO, D_MUSIC };  // (D_VIDEO, D_MUSIC: the pages' rows, drawn as the light and the looks)
+  enum Demo { D_AMBIENT, D_SMOOTH, D_SIZE, D_BG, D_LANGUAGE, D_LOOK, D_COLOR, D_TILT, D_ABOUT, D_CHAPTERS, D_VIDEO, D_MUSIC, D_EVEN };  // (D_EVEN: 1.5. D_VIDEO, D_MUSIC: the pages' rows, drawn as the light and the looks)
   int demo_ = D_AMBIENT;       // what the picture shows (the last setting pointed at)
   int demo_seg_ = -1;          // a segment under the pointer (size, background): shown before it is taken
   double demo_t0_ = 0;         // when the picture changed (it fades in)
@@ -963,6 +1161,13 @@ private:
   int settings_next(int stage) const;
   int settings_first() const;
   bool lang_from_settings_ = false;  // the language list was opened from Settings (back goes there)
+  Panel even_from_ = Panel::Settings;  // (1.5, 7/12) "volume equilibrado"'s page was opened from here (back goes there)
+  double note_t0_ = -1;  // its footnote changed then: the new words fade in
+  static constexpr int kWordButton = 13;  // a switch's word with its arrow: 4 art px before, 3 between, the arrow's 3, 3 after
+  static constexpr int kArrowButton = 9;  // the arrow alone (a window too narrow for the word): 3, the arrow's 3, 3
+  int toggle_base_w(const Row& r) const;  // art px a switch's row needs without its word
+  bool word_room(const Row& r) const;     // its word fits in the panel as wide as its other rows make it (else the arrow alone)
+  int rows_w_ = 0;                        // the rows' width in art px, as the last layout made it (without a picture beside)
   void settings_demo_track(double now);
   void render_preview(Canvas& c, const Rect& box, double s, bool tall = false);  // tall: beside the rows, the whole column
   std::array<Spring, 96> tsw_{};  // each switch in a menu glides on its own
@@ -996,8 +1201,14 @@ private:
   int seg_inset() const;
   bool seg_inset_on_ = false;
   bool icon_grid() const;
+  // (1.5, 10/12) the menu's place, held while the bar changes shape under it: the controls' background
+  // switched on from "interface" made the bar a pill in the middle and the menu went with it, its
+  // switch out from under the pointer (a second click hit the picture). -1: not held
+  int panel_hold_x_ = -1, panel_hold_y_ = -1;
+  void hold_panel_place() { const Rect r = panel_rect(); panel_hold_x_ = r.x; panel_hold_y_ = r.y; }
   Rect panel_rect() const;
-  int chrome_room() const;   // below the window's own buttons
+  int chrome_room() const;
+  int keys_top() const;  // (1.5, 8/12) the shortcut sheet's top: under the window's buttons or the back arrow   // below the window's own buttons
   Rect chrome_rect() const;
   int hit_panel(int x, int y, int* part) const;
   void panel_click(int row, int part, int x, double now);
@@ -1028,7 +1239,7 @@ private:
   static constexpr double kSubDim = 0.28;
   mutable bool lift_cache_valid_=false;
   mutable SubStyle lift_style_;
-  mutable Rect lift_dock_, lift_panel_;
+  mutable Rect lift_dock_;
   mutable int lift_w_=0,lift_h_=0,lift_lines_=0,lift_chars_=0;
   mutable double lift_scale_=0,lift_value_=0,lift_aspect_=0;
   mutable std::vector<std::string> lift_text_;

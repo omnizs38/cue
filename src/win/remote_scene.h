@@ -23,6 +23,7 @@ class RemoteScene {
   // the scene runs on the overlay's own clock: the caller's time is not used
   void close(double) { host_.close(host_.now()); stop_sound(); }
   void follow(HWND owner, double s) { host_.follow(owner, s); }
+  void set_corner(int radius) { host_.set_corner(radius); }  // (the window's rounded corners, see Overlay)
   bool visible() const { return host_.visible(); }
   void connected(const std::string& device, double now);
   void set_sound(bool on);

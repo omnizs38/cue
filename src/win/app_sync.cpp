@@ -99,6 +99,9 @@ void App::sync_dress_copies(std::vector<Track>& subs, int& external) {
       c.forced = o.forced;
       c.is_default = o.is_default;
       c.hearing_impaired = o.hearing_impaired;
+      c.lang_seen = o.lang_seen;      // (1.5, 9/12: its language as Cue read it, and the track it stands
+      c.lang_doubt = o.lang_doubt;    // for: a choice made on the copy is kept as one of the original)
+      c.stands_for = key;
       Track moved = c;
       subs.erase(subs.begin() + (long)i);
       const size_t at = k < i ? k : k - 1;
@@ -178,6 +181,13 @@ void App::sync_track_changed() {
       e = &r->syncs.front();
       trace("sub sync: the same subtitle as before (another film's, or kept), kept");
     }
+  // (1.5, 8/12) a copy named the old way (a session's number) may hold another film's lines by now:
+  // not used; this film is heard again and gets a copy of its own (subsync::copy_trusted)
+  if (e && !e->copy.empty() && !subsync::copy_trusted(e->copy)) {
+    trace("sub sync: a corrected copy under an old name, not used (heard again)");
+    e->copy.clear();
+    e->algo = -1;
+  }
   // a corrected copy (cuts, the fine pass) takes the track's place, when it is still there
   if (e && !e->copy.empty() && e->how == SyncHow::Auto) {
     std::error_code ec;
@@ -300,7 +310,7 @@ void App::sync_start(bool asked, bool whole, bool by_key) {
   job.asked = asked;
   job.film_seconds = play_.in.dur;
   job.id = ++sync_seq_;
-  sync_run_ = {job.id, path_, sync_track_, asked, whole, by_key, false, sync_print(sync_track_)};
+  sync_run_ = {job.id, path_, sync_track_, asked, whole, by_key, false, sync_print(sync_track_), now()};
   sync_running_ = true;
   if (!asked) sync_tried_.insert(path_ + "\n" + sync_track_);
   sync_drops0_ = -1;  // (counted from the next poll: sync_watch_drops)
@@ -315,7 +325,7 @@ void App::sync_start(bool asked, bool whole, bool by_key) {
 // switch turned on) it goes on: the person chose it.
 void App::sync_watch_drops() {
   if (!sync_running_ || sync_run_.asked || audio_only_ || !loaded_ || !mpv_ok_) return;
-  const double d = drops_ + delayed_;  // (observed: App::on_property)
+  const double d = lost_frames();  // (observed: App::on_property)
   if (sync_drops0_ < 0) { sync_drops0_ = d; return; }
   if (d - sync_drops0_ < kSyncDrops) return;
   log("sub sync: stopped, the film lost " + std::to_string((int)(d - sync_drops0_)) + " frames while it listened; resting until Cue opens again");
@@ -327,6 +337,7 @@ void App::sync_cancel() {
   if (!sync_running_) return;
   sub_syncer_.cancel();
   sync_running_ = false;
+  if (!sync_run_.whole) play_.sync_signal_end(now());  // (1.5: the bar's sign, quietly)
   sync_view();
 }
 
@@ -390,24 +401,40 @@ void App::sync_undo() {
   sync_view();
 }
 
+// (1.5, 8/12) A notice about the subtitle, in words with the CC sign ("legenda ligada", "legenda
+// acertada"), when it can help and not bother: never with a menu open (the menu shows it), never
+// two within kSubNoticeGap (a subtitle that comes in and is set right a moment later says the first)
+void App::sub_notice(const char* words) {
+  const double t = now();
+  if (play_.panel_open() || t - sub_notice_at_ < kSubNoticeGap) return;
+  sub_notice_at_ = t;
+  play_.toast(words, "cc", t);
+}
+
 void App::sync_answer(SubSyncer::Answer* a) {
   std::unique_ptr<SubSyncer::Answer> own(a);
   if (!sync_running_ || a->id != sync_run_.id) return;  // (an older one, or cancelled)
   sync_running_ = false;
   const SyncRun run = sync_run_;
+  // (1.5, Biel 3/12) the sign on the bar's CC button (2 s or more of listening) ends here: its light
+  // just stops (8/12: no "CC ✓"; a subtitle it moved a lot says so below, in words)
+  if (!run.whole) play_.sync_signal_end(now());
   if (run.touched || run.path != path_ || run.track != sync_track_ || !loaded_) { sync_view(); return; }
   const subsync::Outcome& o = a->outcome;
   // (always in cue.log, not only with --log: what it heard and how sure it was, to tell later why a
   // film was left alone; no file names)
+  // (1.5, Biel 3/12) and how long it listened, from the start to the answer: "in 3.4 s"
   {
-    char b[260];
+    char b[300];
+    const double took = std::max(0.0, now() - run.t0);
     if (!a->ran)  // (24/11: and why, so a "nothing happened" can be told apart: the film's place, the battery...)
-      std::snprintf(b, sizeof b, "sub sync: did not run%s%s: %s", run.whole ? " (whole film)" : "", run.asked ? ", asked" : "", a->why);
+      std::snprintf(b, sizeof b, "sub sync: did not run%s%s: %s%s, in %.1f s", run.whole ? " (whole film)" : "", run.asked ? ", asked" : "", a->why,
+                    a->failed && a->code ? (" (code " + std::to_string(a->code) + ")").c_str() : "", took);
     else
-      std::snprintf(b, sizeof b, "sub sync: %s%s, %s, delay %.2f s, speed %.4f, runner-up %.2f, %zu parts, %.0f s heard%s",
+      std::snprintf(b, sizeof b, "sub sync: %s%s, %s, delay %.2f s, speed %.4f, runner-up %.2f, %zu parts, %.0f s heard%s, in %.1f s",
                     subsync::verdict_name(o.verdict), run.whole ? " (whole film)" : "",
                     o.by_track ? "by a track" : "by the sound", o.fit.delay, o.fit.ratio, (double)o.fit.runner_up, o.parts,
-                    o.heard_seconds, o.has_cuts() ? ", cuts" : "");
+                    o.heard_seconds, o.has_cuts() ? ", cuts" : "", took);
     log(b);
   }
   RecentItem* r = store_.find(path_);
@@ -468,6 +495,8 @@ void App::sync_answer(SubSyncer::Answer* a) {
     if (run.whole) {  // the whole film not sure either: not again by itself for this track
       if (TrackSync* e = sync_entry(run.track, true); e && e->how != SyncHow::Auto) { e->delay = play_.in.sub_delay; e->how = SyncHow::Checked; }
       save_state();
+      // (1.5, B2) a version found online and put on by Cue: the next one may fit this film
+      if (a->ran && o.verdict == subsync::Verdict::Unsure) online_unsure(run.track);
     } else if (run.by_key) {
       play_.toast(tr(str::toast_sync_unsure), nullptr, now());  // (the `a` key: an answer; the switch and on its own: nothing)
     }
@@ -509,6 +538,8 @@ void App::sync_answer(SubSyncer::Answer* a) {
   }
   if (!e) e = sync_entry(run.track, true);
   if (!e) return;
+  // (1.5, 8/12) how far the lines move, at most, over the film: a delay, and a speed across it
+  const double shift = std::max(std::fabs(delay - play_.in.sub_delay), std::fabs(speed - sync_speed_) * std::max(0.0, play_.in.dur) / 2);
   e->delay = delay;
   e->speed = speed;
   e->how = SyncHow::Auto;
@@ -530,6 +561,14 @@ void App::sync_answer(SubSyncer::Answer* a) {
   // answer it: on its own, or from the menu's switch (seen at work there), the subtitle is simply
   // right (Biel, 24/11: "não precisa de um alerta 'legenda ajustada'")
   if (run.by_key) play_.toast_action(i18n::format(str::toast_sub_synced, {{"delay", fmt_delay(delay)}}), tr(str::toast_undo), now());
+  // (1.5, 8/12, Biel: "gosto dos avisos de legenda, mas não quero que fique enchendo o saco") on its
+  // own, only a subtitle that was clearly off (a second or more: the person may have seen it wrong,
+  // and sees the lines jump) says it was set right, once a film; a small correction, or "already
+  // right", is silent (24/11: "não precisa de um alerta 'legenda ajustada'")
+  else if (shift >= kSubFixedSaid && sub_fixed_film_ != path_) {
+    sub_fixed_film_ = path_;
+    sub_notice(tr(str::toast_sub_fixed));
+  }
   sync_view();
   ensure_anim();
   if (copy.empty()) whole_next();

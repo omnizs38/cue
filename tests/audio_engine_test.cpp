@@ -83,7 +83,9 @@ int wmain(int argc, wchar_t** argv) {
     DWORD deadline = GetTickCount() + 8000;
     do { pump(20); } while (mpv.get_double("time-pos", -1) < 0.6 && GetTickCount() < deadline);
     assert(mpv.get_double("time-pos", -1) >= 0.6);
-    assert(mpv.get_double("dwidth") == (stage == 2 ? 320 : 1024));
+    // (a song is drawn on the music scene's canvas, MusicScene: 1920 wide since the scene was
+    // laid out again; this said 1024, the canvas before it, and failed on Windows)
+    assert(mpv.get_double("dwidth") == (stage == 2 ? 320 : MusicScene{}.W));
     assert(mpv.get_string("video-sync") == (stage == 2 ? "display-resample" : "audio"));
     if (stage == 2) assert(mpv.get_string("lavfi-complex").empty());
     if (stage != 2) {

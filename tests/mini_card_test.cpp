@@ -39,6 +39,13 @@ int main() {
   assert(QueueView::plain_title("Song [Official Video] (Lyrics)") == "Song");
   assert(QueueView::plain_title("Song (Live at Wembley)") == "Song (Live at Wembley)");  // a real part of the name
   assert(QueueView::plain_title("(audio)") == "(audio)");                              // only a label: kept
+  // (10/12) the dash before the label goes with it ("Hunnygloss - Crimson - (320 Kbps)" on Biel's PC)
+  { std::string t, a; QueueView::split_artist_title("Hunnygloss - Crimson - (320 Kbps)", t, a);
+    assert(a == "Hunnygloss" && QueueView::plain_title(t) == "Crimson"); }
+  assert(QueueView::plain_title("Crimson \xe2\x80\x93 (audio)") == "Crimson");
+  assert(QueueView::plain_title("Crimson \xe2\x80\x94 [Official Video]") == "Crimson");
+  assert(QueueView::plain_title("Up - Down") == "Up - Down");                              // no label: a dash stays
+  assert(QueueView::plain_title("A - (audio)") == "A");
   assert(QueueView::plain_title("Remix (feat. X)") == "Remix (feat. X)");
 
   // compact rows: one line, about half the full list's row; the grip zone is narrow
@@ -95,10 +102,68 @@ int main() {
       run(p, now, 0.5);
       p.open_panel_for_preview(3, now);
       run(p, now, 0.6);
-      assert(p.panel_s() == p.s_);
+      assert(p.panel_s() == p.s_);  // (the card's own pixel, as the film's mini player)
       ++cards;
     }
   assert(cards == 12);
+  // (1.5, 10/12) the song's mini player: the same air left of the cover, between it and the words
+  // and right of them; 1.4.2's controls on the cover's foot; the words centred over them, the
+  // title at twice the type when the column holds it
+  {
+    int seen = 0, doubled = 0;
+    for (unsigned dpi : {96u, 120u, 144u, 168u, 192u})
+      for (int size = 0; size < 4; ++size)
+        for (int lng : {400, 480, 640})
+          for (const char* title : {"DNA", "Ice Palace Adolescence"}) {
+            const int cw = (int)std::lround(lng * dpi / 96.0), ch = (int)std::lround(cw / 1.9);
+            const double s = mini_scale(dpi, cw, ch, ui_size_choice(size), true);
+            PlayView p;
+            p.in.audio_only = p.in.cover_scene = p.in.cover_art = p.in.has_cover = p.in.mini_player = true;
+            p.in.dur = 250; p.in.time = 26; p.in.music_title = title; p.in.music_artist = "Number Teddie";
+            for (uint32_t i = 1; i <= 10; ++i) p.in.queue.push_back({i, "Number Teddie - Song " + std::to_string(i) + ".mp3", i == 2, true});
+            p.in.queue_active = p.in.has_next = p.in.has_prev = true; p.in.queue_revision = 1;
+            p.set_base_scale(s); p.resize(cw, ch, s);
+            double now = 1;
+            p.reset(now); p.changed(now);
+            run(p, now, 1.0);
+            assert(p.card_ && p.cmode_ == 0 && p.card_words_px_ > 0);
+            const Rect cv = p.card_cover(), col = p.card_col_;
+            // (the bar's buttons and timeline are laid out from the bar's own corner: dock_rect)
+            auto hot = [&](int id) { const Rect d = p.dock_rect(); for (auto& h : p.hots_) if (h.id == id) return Rect{d.x + h.r.x, d.y + h.r.y, h.r.w, h.r.h}; return Rect{}; };
+            auto line_y = [&] { return p.dock_rect().y + p.tl_.y; };
+            const double sp = p.s_;
+            const int air = cv.x;
+            assert(std::abs((col.x - cv.r()) - air) <= 1 && std::abs((cw - col.r()) - air) <= 1);
+            const Rect play = hot(PlayView::B_PLAY), vol = hot(PlayView::B_VOL), more = hot(PlayView::B_MORE);
+            const Rect prev = hot(PlayView::B_PREV), next = hot(PlayView::B_NEXT);
+            // the playback over the timeline; the volume and "..." under it, on the column's two
+            // ends, level with each other (1.4.2's places)
+            assert(std::abs(prev.cy() - play.cy()) <= 1 && std::abs(next.cy() - play.cy()) <= 1);
+            assert(prev.r() <= play.x && play.r() <= next.x);
+            assert(play.b() <= line_y() && line_y() < vol.y && std::abs(vol.cy() - more.cy()) <= 1);
+            assert(vol.cx() >= col.x && vol.r() <= prev.x && more.x >= next.r() && more.cx() <= col.r());  // (the column's two ends, 1.4.2's glyph edges)
+            // the controls on the cover's foot; the words centred in the room from the cover's top
+            // to 12 art px over the playback's box, never in it
+            assert(std::abs(vol.cy() + 5 * sp - cv.b()) <= sp);
+            const double top = p.card_words_y_, foot = p.card_words_foot_ * sp;
+            assert(top >= cv.y - 1 && foot <= play.y - 12 * sp + 1);
+            // drawn: centred in that room; in the smallest cards, down to 4 art px over the playback
+            const int wy = p.card_words_at(), wh = p.music_base_.h;
+            const int ry = p.card_words_y_, rb = p.card_words_y_ + p.card_words_h_;
+            if (wh <= p.card_words_h_) assert(wy >= cv.y - 1 && rb <= foot + 2 && wy + wh <= rb && std::abs((wy - ry) - (rb - wy - wh)) <= 1);
+            else assert(wy + wh <= play.y - 4 * sp + 1);
+            if (std::string(title) == "DNA" && p.card_cap_px_ == (int)std::lround(2 * std::max(p.px_round(1.5 * sp), 2 * sp - 0.5))) ++doubled;  // (a half pixel under twice the type: 10/12)
+            // the list open: the playback steps into the foot's row, the timeline over it, the
+            // list over the timeline (1.4.2)
+            p.open_panel_for_preview(10, now);
+            run(p, now, 0.8);
+            const Rect play2 = hot(PlayView::B_PLAY), vol2 = hot(PlayView::B_VOL);
+            assert(std::abs(play2.cy() - vol2.cy()) <= 1 && line_y() < play2.y && p.card_list_bottom_ <= line_y());
+            ++seen;
+          }
+    assert(seen == 5 * 4 * 3 * 2);
+    assert(doubled >= 30);  // (a short title at twice the type where the card's words have the room)
+  }
   // a song changing: its words step out, the next ones come in
   {
     PlayView p;

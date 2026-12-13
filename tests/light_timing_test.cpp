@@ -1,5 +1,5 @@
 // The room's light after a cut (17/11; the engine 27/11, see LightFlow): asked a moment ahead, applied when the film gets there,
-// every change a breath (four stages in OKLab: no jolt at the start, no dark middle, a soft landing),
+// every change a glide in OKLab (LightFlow: no jolt at the start, no dark middle, a soft landing),
 // the zones blended round the ring in OKLab, and nothing asked or painted more often.
 #include "../src/core/light_timing.h"
 #include "../src/core/light_flow.h"
@@ -35,59 +35,6 @@ int main() {
   for (int i = 0; i < 4000; ++i) {
     const Rgb c{(uint8_t)(std::rand() & 255), (uint8_t)(std::rand() & 255), (uint8_t)(std::rand() & 255)};
     assert(dist(from_oklab(to_oklab(c)), c) <= 1);
-  }
-
-  // a cut, on a breath: red to green
-  const double dt = 1 / 30.0;
-  const Rgb red{230, 40, 30}, green{30, 220, 80};
-  LightBreath b;
-  b.step(red, 0.8, dt, LightTiming::kTauCut);
-  assert(b.rgb().r == red.r && b.rgb().g == red.g);
-  double t = 0, t10 = -1, t90 = -1, at_015 = -1, peak = 0, peak_t = 0, last_v = 0, min_luma = 1;
-  Rgb prev = b.rgb();
-  int biggest = 0;
-  bool landed = false;
-  for (int i = 0; i < 120; ++i) {
-    b.step(green, 0.85, dt, LightTiming::kTauCut);
-    t += dt;
-    const Rgb c = b.rgb();
-    // how far, as it is seen (OKLab: the perceptual distance from the start over the whole way)
-    const Lab o = to_oklab(c), s0 = to_oklab(red), s1 = to_oklab(green);
-    const double p = std::hypot(o.L - s0.L, o.a - s0.a, o.b - s0.b) / std::hypot(s1.L - s0.L, s1.a - s0.a, s1.b - s0.b);
-    if (t10 < 0 && p >= 0.1) t10 = t;
-    if (t90 < 0 && p >= 0.9) t90 = t;
-    if (at_015 < 0 && t >= 0.15) at_015 = p;
-    const double v = p - last_v;
-    last_v = p;
-    if (v > peak) { peak = v; peak_t = t; }
-    biggest = std::max(biggest, dist(c, prev));
-    // never darker on the way than where it starts or lands (a mix of sRGB numbers dipped to ~45%)
-    min_luma = std::min(min_luma, luma(c) / std::min(luma(red), luma(green)));
-    // it only goes forward (no overshoot), channel by channel
-    assert(c.g >= prev.g && c.r <= prev.r);
-    prev = c;
-    if (b.resting) { landed = true; assert(c.r == green.r && c.g == green.g && c.b == green.b); break; }
-  }
-  assert(landed && t < 3.0);                // it lands, exactly on the colour, within 3 s
-  assert(at_015 >= 0 && at_015 < 0.03);     // no jolt: under 3% after 0.15 s
-  assert(t90 > 1.0 && t90 < 2.0);           // a cut takes about as long as before (16r: 1.2 s)
-  assert(peak_t > 0.3);                     // its speed peaks in the middle, not at the start
-  assert(min_luma > 0.97);
-  assert(biggest <= 12);                    // the largest step between two ticks
-
-  // a new sample half way (the next colour, or the same scene a bit different) only retargets it:
-  // the speed carries on, never a jump, never a restart from rest
-  {
-    LightBreath c;
-    c.step(red, 0.8, dt, LightTiming::kTauCut);
-    for (int i = 0; i < 18; ++i) c.step(green, 0.85, dt, LightTiming::kTauCut);
-    Rgb a = c.rgb();
-    c.step(green, 0.85, dt, LightTiming::kTauCut);
-    const int before = dist(c.rgb(), a);
-    a = c.rgb();
-    c.step(Rgb{40, 200, 120}, 0.85, dt, LightTiming::kTauGradual);  // a gradual sample right then
-    const int after = dist(c.rgb(), a);
-    assert(before > 2 && after > 0 && std::abs(after - before) <= 3);
   }
 
   // the ring: two neighbouring zones blend without a darker seam, and round the corner it joins up
@@ -236,5 +183,5 @@ int main() {
     std::printf("light_flow: a pan %.0f levels behind at most; a new shot half way at %.2f s, landed at %.2f s, off the line %.3f\n",
                 worst, half, landed, off_line);
   }
-  std::printf("light_timing_test: ok (a cut breathes: under 3%% at 0.15 s, 90%% in %.2f s, lands at %.2f s; no dark middle)\n", t90, t);
+  std::printf("light_timing_test: ok (the timing of a film's colours, OKLab both ways, the ring without a dark seam, the light's flow)\n");
 }

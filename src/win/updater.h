@@ -17,6 +17,8 @@ struct UpdateMsg {
   int percent = 0;           // Progress
   std::wstring file;         // Downloaded: the verified installer
   std::string error;         // for the log
+  bool not_signed = false;   // Failed: downloaded whole, but without the author's signature, or one
+                             // that does not check (the file is already deleted)
 };
 
 void update_check_async(HWND hwnd, UINT msg, bool manual);

@@ -14,5 +14,6 @@ int main(){using namespace remote;
  assert(next_episode("Show.S01E01.mkv",{"Show.S01E01.mkv","Other.S01E02.mkv"}).empty());
  assert(next_file("A.S01E09.mkv",{"A.S01E09.mkv","Z.S01E01.mkv"})=="Z.S01E01.mkv");
  State s;s.next="Other.mkv";assert(state_json(s).find("\"nextAuto\":false")!=std::string::npos);
+  {State n;n.next_id=6;assert(state_json(n).find("\"nextId\":6")!=std::string::npos);State m;assert(state_json(m).find("\"nextId\":-1")!=std::string::npos);}  // (10/12) the phone marks the PC's next
  std::cout<<"Series identity: mixed shows, final episode, next season, separators, release group and manual fallback passed\n";
 }

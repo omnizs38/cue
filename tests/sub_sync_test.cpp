@@ -373,6 +373,23 @@ int main() {
     for (size_t i = 0; i < t.cues.size(); ++i)
       if (t.cues[i].speech != (i >= k)) { std::printf("not as expected: %s\n", t.cues[i].text.c_str()); assert(false); }
   }
+  // (1.5, found by tools/fuzz_files.cpp) an ASS file whose Format line names fewer fields than the
+  // usual ten: read by the names it gives (it used to read past the line's fields, and the
+  // corrected copy wrote past them), and a Format without "Text" or "Start" gives no line
+  {
+    Subtitle a;
+    assert(parse_subtitle("[Script Info]\n[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:02.50,oi, tudo bem\n", a));
+    assert(a.cues.size() == 1 && a.cues[0].text == "oi, tudo bem" && a.cues[0].style.empty());
+    assert(std::fabs(a.cues[0].start - 1) < 1e-9 && std::fabs(a.cues[0].end - 2.5) < 1e-9);
+    const std::string copy = retimed_copy(a, {3.0}, {4.5});
+    assert(copy.find("Dialogue:0:00:03.00,0:00:04.50,oi, tudo bem") != std::string::npos);
+    Subtitle b;
+    assert(!parse_subtitle("[Events]\nFormat: Layer, Start, End, Style\nDialogue: 0,0:00:01.00,0:00:02.00,Default\n", b));
+    assert(!parse_subtitle("[Events]\nFormat: Text\nDialogue: x\n", b));
+    Subtitle c;  // the usual ten, and no Format line at all: as before
+    assert(parse_subtitle("[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,a, b\n", c) && c.cues[0].text == "a, b" &&
+           c.cues[0].style == "Default");
+  }
   std::printf("sub_sync_test: ok\n");
   return 0;
 }

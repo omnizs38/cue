@@ -110,5 +110,52 @@ int main() {
     p.resize(size.first,size.second,1);p.reset(1);p.key("q",false,false,1);
     for(int k=0;k<80;++k)p.tick(1+k/60.,1./60);  // (returns: it no longer loops forever)
   }
-  puts("Queue sheet: complete 512-item list, drag/drop, cancellation, scroll, keyboard, image bounds, 96 adaptive layouts and panels anchored to their button and clear of the controls passed");
+  {
+    // (Biel, 6/12) a click on auto-play (or another button) is not a row held: the arrow stays,
+    // the grabbing hand is only for a file's row
+    QueueView v;v.sync(entries,1);v.set_autoplay(true,true,Rgb{255,255,255});v.layout(720,704,2);v.opened();settle(v);
+    const Rect ab=v.button(-7);
+    v.down(ab.x+ab.w/2,ab.y+ab.h/2);
+    assert(v.held()&&!v.held_row()&&!v.dragging());
+    assert(v.up(ab.x+ab.w/2,ab.y+ab.h/2).action==QueueView::Action::AutoPlay);
+    const int ry=v.viewport_.y+v.row_h()/2;
+    v.down(16,ry);assert(v.held_row());v.up(16,ry);
+  }
+  // (1.5, Biel 10/12) music's list fades at its top once rows went up past it, as at its foot: its
+  // first lines all but gone, the lines past the fade's 18 art px whole; at the top, no fade
+  {
+    std::vector<QueueEntry> q;
+    for(uint32_t i=0;i<14;++i)q.push_back({i+1,"Song "+std::to_string(i)+".mp3",i==1,true});
+    auto band=[&](double steps,int a,int b){  // the brightest alpha in lines [a,b) of the viewport
+      QueueView v;v.set_bare(true);v.sync(q,1);v.layout(1140,990,3);v.opened();
+      for(int i=0;i<60;++i)v.tick(1/60.0);
+      for(uint32_t id=1;id<=14;++id)v.thumbnail(id,std::vector<uint32_t>(84*48,0xFF808080u));
+      if(steps>0)v.wheel(-steps);
+      for(int i=0;i<120;++i)v.tick(1/60.0);
+      Canvas c;v.draw(c,false);
+      unsigned m=0;
+      for(int y=v.viewport_.y+a;y<v.viewport_.y+b&&y<c.h;++y)for(int x=0;x<c.w;++x)m=std::max(m,(c.px[(size_t)y*c.w+x]>>24)&255u);
+      return m;
+    };
+    const unsigned edge=band(2.2,0,3),past=band(2.2,60,200);
+    assert(past>200&&edge*6<past);
+    assert(band(0,0,200)>200);  // (at the top: the first row whole, no fade over it)
+  }
+  // (10/12) "next" on the row the app will play next: shuffle's pick, not the row under the
+  // playing one (Biel's PC: "proximo: Music Baby" while N played DNA); 0: none; -1: the row under
+  {
+    QueueView v;
+    std::vector<QueueEntry> six;
+    for(uint32_t i=1;i<=6;++i)six.push_back({i,"Artist - Song "+std::to_string(i)+".mp3",i==2,true});
+    v.sync(six,7);
+    const int cur=v.current_index();
+    auto marked=[&]{std::vector<uint32_t> m;for(int i=0;i<(int)v.items_.size();++i)if(v.is_next(v.items_[i].entry,i,cur))m.push_back(v.items_[i].entry.id);return m;};
+    assert(marked()==std::vector<uint32_t>{3});           // not told: the row under the playing one
+    assert(v.set_next(6)&&!v.set_next(6));                 // shuffle's pick (a change once)
+    assert(marked()==std::vector<uint32_t>{6});
+    assert(v.set_next(0)&&marked().empty());               // nothing follows
+    v.set_next(2);assert(marked().empty());                // never the playing row itself
+    v.set_next(-1);assert(marked()==std::vector<uint32_t>{3});
+  }
+  puts("Queue sheet: complete 512-item list, drag/drop, cancellation, scroll, keyboard, image bounds, 96 adaptive layouts and panels anchored to their button and clear of the controls, the grabbing hand only on a row passed");
 }

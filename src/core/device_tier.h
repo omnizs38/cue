@@ -71,7 +71,31 @@ struct DeviceTier {
   // only with 6 threads or more. With 3 to 5 (an i3, a Pentium, a Celeron) the short check alone,
   // once per subtitle; below that (or drawing by software) the switch starts off (sub_sync()).
   bool sub_sync_whole() const { return sub_sync() && threads >= 6; }
+
+  // (1.5, 7/12, Biel: "o vídeo responder na hora" num PC fraco) A film the processor decodes (the
+  // graphics card does not take its codec, or there is none) on a PC of 8 threads or fewer: when
+  // the decoder falls behind the sound, the engine skips decoding the frames nothing else needs
+  // (`framedrop=decoder+vo`) instead of decoding every one late. Measured with the engine on 2
+  // cores held to 1.2 of them (tools/play_timing.cpp, a 4K HEVC 10-bit film): the picture was
+  // 0.9 s behind the sound on average (1.5 s at worst) and lost 70% of its frames; with it, 23 ms
+  // (0.1 s at worst) and 26%. A decoder that keeps up drops nothing (the engine only skips frames
+  // when the picture is already late), and the graphics card's decoding is never touched.
+  // Only with the sound timing the film (video-sync "audio": film_clock gives it to a film above
+  // 1080p on integrated graphics or the battery): timed by the screen (display-resample) the same
+  // test gained nothing (the picture 0.5 s behind with it off, 0.8 s with it on), so it stays off.
+  bool decoder_framedrop(bool software_decoding, bool sound_clock) const { return software_decoding && sound_clock && weak_cpu(); }
+  // (1.5) the film's detail ("imagem", nitidez): a pass on every frame of the film. A graphics
+  // card draws it in a moment; drawn by the processor (no card Windows can use) it costs about as
+  // much as the rest of the picture, so there the slider rests, saying why
+  bool picture_detail() const { return !software(); }
 };
+
+// the engine's `framedrop` for a film: "decoder+vo" where DeviceTier::decoder_framedrop says so,
+// else the engine's own default ("vo": only the picture's side drops a late frame). A song's picture
+// (the spectrum, the cover) is drawn by a filter, never decoded: always "vo".
+inline const char* film_framedrop(const DeviceTier& device, bool audio_only, const std::string& hwdec_current, const std::string& video_sync) {
+  return !audio_only && device.decoder_framedrop(hwdec_current == "no", video_sync == "audio") ? "decoder+vo" : "vo";
+}
 
 // The film's clock (`video-sync`): `display-resample` draws at the screen's refresh rate so the UI
 // over the film glides at 60 Hz+, and is what a dedicated card on power uses up to 4K. On

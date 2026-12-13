@@ -10,7 +10,10 @@ struct PropSet {
   std::string value;
 };
 
-extern const char* const kSubFontFamily[3];  // "Cue Omni", "Cue Clean", "Cue Readable"
+extern const char* const kSubFontFamily[3];
+// (1.5, Biel 6/12: "a caixa dela tá muito apertadinha") the background box's padding around the
+// words, in px of a 720 px tall picture (4 until 1.5; the engine takes one number for every side)
+inline constexpr double kSubBoxPad = 8;  // "Cue Omni", "Cue Clean", "Cue Readable"
 extern const char* const kSubFontLabel[3];   // "Omni", "Clean", "Readable"
 
 // dim (0..1): how much of the line shows; a panel over it steps it back (colours only, no layout)

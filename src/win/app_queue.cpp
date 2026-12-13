@@ -17,7 +17,12 @@ void App::queue_refresh() {
   play_.changed(now()); ensure_anim(); remote_publish();
 }
 
-size_t App::queue_add(const std::vector<std::string>& paths,bool replace) {
+size_t App::queue_add(const std::vector<std::string>& in,bool replace,bool only_new) {
+  // (1.5, 13/12, tarde) the list's own door: a document, a program or a picture never goes in,
+  // whoever hands it over (the callers that face the person already said so)
+  std::vector<std::string> paths;
+  for(auto& p:in) if(!surely_not_media_path(p)) paths.push_back(p);
+  if(paths.size()<in.size()) log("queue: left out "+std::to_string(in.size()-paths.size())+" file(s) that are not media");
   if(paths.empty())return 0;
   if(replace)queue_.clear();
   std::vector<std::string> batch=paths;
@@ -25,6 +30,8 @@ size_t App::queue_add(const std::vector<std::string>& paths,bool replace) {
     queue_.append({path_}); queue_.select_path(path_);
     batch=MediaQueue::without_first(std::move(batch),path_);
   }
+  // a folder: what the list already holds stays where it is, once (counted as accepted)
+  if(only_new&&!replace)batch=queue_.without_listed(std::move(batch));
   const size_t added=queue_.append(batch);
   if(added<batch.size())say(tr(str::queue_limit));
   if((replace||mode_!=Mode::Play)&&!queue_.items().empty())queue_play(queue_.items().front().id);
@@ -139,7 +146,7 @@ void App::finish_folder() {
   }
   if(job->failed) {say(tr(str::notice_open_failed));queue_notice(tr(str::notice_open_failed),3);return;}
   if(job->files.empty()) {auto label=tr(job->limited?str::queue_limit:str::queue_no_media);say(label);queue_notice(label,job->limited?3:2);return;}
-  size_t added=queue_add(job->files,job->replace);
+  size_t added=queue_add(job->files,job->replace,true);
   bool limited=job->limited||added<job->files.size();
   if(job->limited&&added>=job->files.size())say(tr(str::queue_limit));  // (queue_add said it already when the list was full: once, 1.4.1)
   queue_notice(tr(limited?str::queue_limit:str::queue_added),added?1:3);
@@ -158,6 +165,11 @@ void App::queue_thumbnail_tick() {
     uint32_t id=play_.queue_thumbnail_request();
     if(const auto* item=queue_.get(id)) {
       queue_thumb_job_=request_file_thumbnail(item->path,audio_path(item->path));
+      if(queue_thumb_job_)queue_thumb_id_=id;
+    } else if(const int i=QueueEntry::folder_id(id)&&!queue_.active()?folder_index_of(id):-1;i>=0) {
+      // (1.5, 6/12) a folder row's picture, as a listed one's (the shell's: a file only in the
+      // cloud is never brought down for it)
+      queue_thumb_job_=request_file_thumbnail(folder_series_[(size_t)i],false);
       if(queue_thumb_job_)queue_thumb_id_=id;
     }
   }

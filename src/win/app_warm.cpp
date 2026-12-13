@@ -5,6 +5,7 @@
 #include <fstream>
 #include <string>
 
+#include "helper_job.h"
 #include "../core/util.h"
 #include "app.h"
 #include "platform.h"
@@ -95,12 +96,13 @@ void App::warm_shaders_check() {
   }
   if (engine_cfg_.log) cmd += L" \"log=" + (data_dir_ / "mpv-warm.log").wstring() + L"\"";
   // a job: the helper ends with Cue, whatever way Cue ends
-  warm_job_ = CreateJobObjectW(nullptr, nullptr);
-  JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
-  li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-  if (warm_job_) SetInformationJobObject(warm_job_, JobObjectExtendedLimitInformation, &li, sizeof li);
+  warm_job_ = helper_job::create();  // (ends with Cue; one process, no clipboard: helper_job.h)
   STARTUPINFOW si{};
   si.cb = sizeof si;
+  // no spinning "working in background" pointer (as the other helpers): Windows showed it for 2 s
+  // over Cue whenever this one started, a moment after a film opened (Biel, 7/12: "aparece o
+  // carregando no mouse"); held still while a film plays, it never made the first move that ends it
+  si.dwFlags = STARTF_FORCEOFFFEEDBACK;
   PROCESS_INFORMATION pi{};
   if (!CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED | IDLE_PRIORITY_CLASS,
                       nullptr, nullptr, &si, &pi)) {
@@ -152,7 +154,7 @@ void App::warm_shaders_stop(const char* why) {
 void App::warm_watch_drops() {
   if (!warm_proc_ || audio_only_ || !loaded_ || !mpv_ok_) return;
   if (warm_held_) { warm_drops0_ = -1; return; }  // (held still: the frames are not its)
-  const double d = drops_ + delayed_;  // (observed: App::on_property)
+  const double d = lost_frames();  // (observed: App::on_property)
   const double t = now();
   // (the film's first 3 s are its own: its opening, its own shaders being made)
   if (warm_drops0_ < 0 || d < warm_drops0_ || t - open_started_ < 3) { warm_drops0_ = d; return; }

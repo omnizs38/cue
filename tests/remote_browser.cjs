@@ -67,11 +67,16 @@ const server=http.createServer((req,res)=> {
 
   await page.locator('#bMenu').click();await page.waitForTimeout(100);
   const menu=await page.locator('#menu').boundingBox();
-  const menuEnd=await page.locator('#rows').boundingBox();
+  // (1.5, 7/12) the menu's six rows scroll on a small phone: what is seen is the list's box, and
+  // whatever the box cuts off must be reachable (the box scrolls, and fades at its foot)
+  const menuEnd=await page.locator('#rowsBox').boundingBox();
   assert(menuEnd.y+menuEnd.height <= bounds.wheel.y, 'menu overlaps controls');
+  // (by layout, not by what is drawn: the rows are still rising in)
+  const cut=await page.evaluate(()=>{const b=document.getElementById('rowsBox'),list=document.getElementById('rows'),last=list.lastElementChild;return {over:list.offsetTop+last.offsetTop+last.offsetHeight>b.clientHeight+1,scroll:b.classList.contains('scroll'),more:b.classList.contains('more')};});
+  assert(!cut.over || (cut.scroll && cut.more), 'rows cut off and not reachable: '+width+'x'+height+' '+JSON.stringify(cut));
   await page.screenshot({path:`build/remote-browser/menu-${width}x${height}.png`,fullPage:true});
   await page.locator('#rows [data-row="0"]').click();await page.waitForTimeout(100);
-  const subRows=await page.locator('#rows').boundingBox();
+  const subRows=await page.locator('#rowsBox').boundingBox();
   assert(subRows.y+subRows.height <= bounds.wheel.y,'subtitle menu overlaps controls');
   await page.screenshot({path:`build/remote-browser/subtitles-${width}x${height}.png`,fullPage:true});
   const nextLabels=await page.evaluate(()=>{

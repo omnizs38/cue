@@ -1,5 +1,10 @@
 #include "app.h"
+#include "../core/open_failure.h"
+#include "../core/back_ring.h"
 #include "../core/track_lang.h"
+#include "../core/text_lang.h"
+#include "../core/sub_ref.h"
+#include "../core/sub_fetch.h"
 #include "../core/detached_thread.h"
 #include "../core/oom_guard.h"
 #include "sub_sample.h"
@@ -9,6 +14,7 @@
 #include "single_instance.h"
 #include "video_enhance.h"
 #include "../core/video_enhance.h"
+#include "../core/log_where.h"
 
 #include <dwmapi.h>
 #include <wincodec.h>
@@ -26,6 +32,7 @@
 #include <set>
 #include <climits>
 #include <cmath>
+#include <optional>
 #include <ctime>
 #include <fstream>
 #include <mutex>
@@ -38,6 +45,7 @@
 #include "../core/sub_style.h"
 #include "../core/util.h"
 #include "../core/recents_view.h"
+#include "../core/same_names.h"
 #include "../core/media_header.h"
 #include "../core/ogg_kind.h"
 #include "../core/resize_hit.h"
@@ -52,6 +60,7 @@
 #include "ui_language.h"
 #include "../core/i18n.h"
 #include "../core/version.h"
+#include "../core/sub_store.h"
 
 namespace {
 // music's room light: part of the look (the films' ambient switch and strength are the films')
@@ -76,12 +85,18 @@ void frame_saved_sound() {
 }
 enum Obs : uint64_t {
   O_PAUSE = 1, O_TIME, O_DUR, O_VOL, O_MUTE, O_TRACKS, O_SID, O_AID, O_SUBDELAY, O_SUBVIS, O_IDLE, O_SUBTEXT, O_SPEED,
-  O_VIDEO_PARAMS, O_HWDEC, O_EOF, O_OSDW, O_OSDH, O_CHAPTERS, O_AO, O_AUDIO_DEVICES, O_DROPS, O_DELAYED
+  O_VIDEO_PARAMS, O_HWDEC, O_EOF, O_OSDW, O_OSDH, O_CHAPTERS, O_AO, O_AUDIO_DEVICES, O_DROPS, O_DELAYED, O_DEC_DROPS
 };
 constexpr uint64_t kReplySeek = 100, kReplyOverlay = 1000, kReplyOverlayRemove = 2000;  // +layer (frames saved: 1 << 45 + n)
 constexpr uint64_t kReplyAudioAdd = 105;
+constexpr uint64_t kReplySubAdd = 106;  // (1.5, 13/12: a subtitle file chosen by hand, refused?)
 constexpr uint64_t kReplyFileFormat = (1ull << 43) + 7;  // (on_file_loaded: a transport stream?)
 constexpr uint64_t kReplyHiddenTime = (1ull << 43) + 8;  // (the time asked for while nobody sees the window: sync_time_watch)
+constexpr uint64_t kReplyAvGap = (1ull << 43) + 9;  // (1.5: the sound's position, against the picture's: ClockWatch::gap)
+constexpr uint64_t kReplyEvenVolume = (1ull << 43) + 11;  // (1.5, 6/12: "volume equilibrado" turned on or off: refused?)
+constexpr uint64_t kReplyFileSize = (1ull << 43) + 10;  // (1.5: a network film's size, for its back ring: back_ring.h)
+constexpr uint64_t kReplyLanded = 1ull << 38;  // + a count (1.5, 7/12: where an arrow's step landed, seek_landed)
+constexpr uint64_t kReplyFileInfo = 1ull << 37;  // + a count * 32 + the field (1.5, 7/12: refresh_file_info)
 constexpr uint64_t kHookLoad = 200, kHookPreloaded = 201, kHookUnload = 202;
 
 // Every key the player reacts to is routed back to us; nothing of mpv's own bindings remains.
@@ -219,6 +234,9 @@ bool audio_path(const std::string& path, int wait_ms) {
 // a song's card turns its new cover in as the song starts: its pictures come at 60 a second from
 // the first one, so the turn needs no head start (see audio_still_tail)
 static constexpr double kFlipSettle = 0.0;
+// where the engine looks for a film's subtitles: beside it, in these folders beside it (and, for a
+// film with subtitles Cue downloaded, its folder in Cue's own: App::kept_subs_for)
+static constexpr const char* kSubFilePaths = "subs;Subs;legendas;Legendas;legenda";
 
 double App::now() const {
   LARGE_INTEGER t;
@@ -274,6 +292,37 @@ void cue_log_open(const std::filesystem::path& dir) {
   }
 }
 
+// (1.5, QA) the .exe this is and its folder, for the log ("Cue-1.5-teste-39.exe in TESTAR"), and its
+// edition: never the whole path nor the person's name (log_where.h)
+std::string cue_exe_where() {
+  wchar_t exe[32768] = {};
+  const DWORD n = GetModuleFileNameW(nullptr, exe, 32767);
+  wchar_t profile[MAX_PATH + 1] = {};
+  const DWORD pn = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+  const std::string where = log_where::exe_where(n ? narrow(exe) : std::string(), pn && pn < MAX_PATH ? narrow(profile) : std::string());
+#if CUE_STORE_BUILD
+  return where + ", microsoft store edition";
+#elif CUE_OFFICIAL_BUILD
+  return where + ", github edition";
+#else
+  return where + ", github edition, test build";
+#endif
+}
+
+// a line from a Cue that is not the one running (a second start handing over its file): written at
+// once, as App::log writes its lines
+void cue_log_line(const std::string& msg) {
+  std::time_t t = std::time(nullptr);
+  char b[32];
+  std::tm tmv{};
+  localtime_s(&tmv, &t);
+  std::strftime(b, sizeof b, "%Y-%m-%d %H:%M:%S", &tmv);
+  std::lock_guard<std::mutex> lock(g_log_mu);
+  g_log_buf += b;
+  g_log_buf += "  +0ms  " + msg + "\n";
+  log_write_locked();
+}
+
 void cue_log_flush(bool crashing) {
   if (crashing) {  // the crash handler: never wait on a lock the crashed thread may hold
     if (g_log_mu.try_lock()) { log_write_locked(); g_log_mu.unlock(); }
@@ -327,6 +376,8 @@ bool App::init(HINSTANCE inst, const std::vector<std::string>& args, int show) {
   if (!moved) log("data folder: still the old one (it was in use); moved at the next start");
   for (auto& a : args) if (a == "--log") engine_log_ = true;
   for (auto& a : args) if (a == "--low-memory-test") memory_low_test_ = true;
+  // (1.5, 7/12) measuring on a strong PC as if it were a weak one (TESTAR\medir-pc-fraco.bat)
+  for (auto& a : args) if (a == "--weak-pc-test") weak_pc_test_ = 1; else if (a == "--weak-pc-test-before") weak_pc_test_ = 2;
   // Prepare the worker now, but map the DLL only after the first paint. DLL
   // initialization holds Windows' loader lock and can stall window creation
   // on the UI thread even when LoadLibrary itself runs on a worker.
@@ -339,19 +390,30 @@ bool App::init(HINSTANCE inst, const std::vector<std::string>& args, int show) {
   play_.in.controls_free = store_.controls_free;
   play_.in.settings_examples = store_.settings_examples;
   play_.in.mini_sub_size = store_.mini_sub_size;
+  play_.in.even_volume = store_.even_volume; play_.in.even_where = store_.even_where;  // (Settings over the home shows it too)
+  play_.in.auto_next = store_.auto_next;
   play_.in.loop = store_.loop;
   play_.in.loop_all = store_.loop_all;
   play_.in.shuffle = store_.shuffle;
   play_.in.ui_scale = store_.ui_scale;
   play_.in.ambient = store_.ambient;
   play_.in.ambient_strength = store_.ambient_strength;
+  // (1.5, 12/12) "movimento suave" is the saved choice from the start: Settings over the home said
+  // "desligado" until a film opened and apply_smooth copied it (Biel's PC: on, shown off)
+  play_.in.smooth_motion = store_.smooth_motion;
+  // (the same for the music's page and the chapters: copied only when a file opened, until now)
+  play_.in.music_look = store_.music_look;
+  play_.in.music_mono = store_.music_mono;
+  play_.in.cover_tilt = store_.cover_tilt;
+  play_.in.chapters_on = store_.chapters;
   play_.set_double_click_time(GetDoubleClickTime() / 1000.0);
-  log(std::string("start ") + CUE_VERSION);
+  log(std::string("start ") + CUE_VERSION + " (" + cue_exe_where() + ")");
   if (store_.load_status != "ok") log("settings " + store_.load_status); else trace("settings ok");
   reduce_motion() = system_reduce_motion();
   set_high_contrast(system_high_contrast());
   for (auto& a : args) if (!a.empty() && a.rfind("--", 0) != 0) pending_open_ = a;
   pending_from_args_ = !pending_open_.empty();
+  pending_from_start_ = pending_from_args_;  // (said with the first file's times)
   // the welcome comes on a plain first start; opened straight into a file, it waits for next time
   onboarding_ = !store_.onboarded && pending_open_.empty();
   for (auto& a : args) if (a == "--welcome") onboarding_ = pending_open_.empty();
@@ -409,7 +471,7 @@ bool App::init(HINSTANCE inst, const std::vector<std::string>& args, int show) {
   GetMonitorInfoW(mon, &mi);
   using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
   GetDpiForMonitorFn dpi_fn = nullptr;
-  if (HMODULE sh = LoadLibraryW(L"shcore.dll"))
+  if (HMODULE sh = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
     dpi_fn = reinterpret_cast<GetDpiForMonitorFn>(reinterpret_cast<void*>(GetProcAddress(sh, "GetDpiForMonitor")));
   auto monitor_dpi = [&](HMONITOR m) {
     UINT dx = 96, dy = 96;
@@ -510,7 +572,8 @@ bool App::init(HINSTANCE inst, const std::vector<std::string>& args, int show) {
     remote_pair_deadline_ = 0;
     remote_.set_pairing(false, "");
     gray_ = gray_target_ = 0;
-    if (gray_sent_ != 0 && mpv_ok_) { mpv_.set_double_async("saturation", 0); gray_sent_ = 0; }
+    gray_k_ = 0;
+    send_picture();
     ensure_anim();
   };
   scene_.on_tick = [this](double t) {
@@ -538,14 +601,15 @@ bool App::init(HINSTANCE inst, const std::vector<std::string>& args, int show) {
 
   // everything the engine needs, copied while nobody else is using it; then it may go on
   engine_cfg_.wid = (int64_t)(intptr_t)video_;
-  engine_cfg_.slang = store_.slang;
-  engine_cfg_.alang = store_.alang;
+  // (1.5, 9/12: no language picked by hand for every film any more; the sound and the subtitle are
+  // Cue's, once the tracks are known: apply_media_tracks)
   engine_cfg_.volume = store_.volume;
   engine_cfg_.muted = store_.muted;
   engine_cfg_.log = engine_log_;
   recent_thumbs_.start(hwnd_, WM_APP_HOME_THUMB, data_dir_ / "thumbs");
   low_memory_ = CreateMemoryResourceNotification(LowMemoryResourceNotification);
   sound_finder_.init(data_dir_.wstring(), hwnd_, WM_APP_SOUND_PARTS);
+  track_mix_finder_.init(data_dir_.wstring(), hwnd_, WM_APP_SOUND_PARTS);
   home_shown_at_ = now();  // (the helper's pictures wait a moment after the start too)
   // the list waits a moment for the pictures already on disk (read from now on, while the window
   // is made), so they come in with it instead of one by one over their stand-ins
@@ -572,6 +636,8 @@ bool App::init(HINSTANCE inst, const std::vector<std::string>& args, int show) {
   if (!pending_open_.empty()) { shell_batch_t_ = now(); shell_batch_cold_ = true; }  // (opened with a file: the rest of a selection may follow)
   ShowWindow(hwnd_, show);
   UpdateWindow(hwnd_);
+  window_drawn_at_ = now();  // (1.5: said with the start, app_measure.cpp)
+  play_.in.caps_lock = (GetKeyState(VK_CAPITAL) & 1) != 0;  // (1.5, 5/12: kept fresh by caps_refresh)
   lan_refresh();  // (the network address, for the remote control, found off the window's thread)
   trace("first paint");
   // Overlap the unchanged home departure with engine/file preparation, rather
@@ -701,7 +767,9 @@ DWORD WINAPI App::engine_main(void* p) {
   auto* self = static_cast<App*>(p);
   WaitForSingleObject(self->engine_go_, INFINITE);
   // The shell is already visible. Load while its departure animation runs.
+  const double dll_t0 = self->now();
   bool loaded = self->mpv_.load(exe_dir(), &self->engine_err_);
+  self->engine_dll_ms_ = (self->now() - dll_t0) * 1000;  // (1.5: said with the start, app_measure.cpp)
   if (loaded) self->trace("engine DLL mapped"); else self->log("engine DLL failed");
   bool ok = loaded && self->start_engine();
   PostMessageW(self->hwnd_, WM_APP_ENGINE, ok ? 1 : 0, 0);
@@ -729,7 +797,9 @@ bool App::start_engine() {
   if (!cloud_ok) log("blur shader could not be written (a full disk?): the picture opens without it");
   o("vo", "gpu-next");
   if (cloud_ok) o("glsl-shaders", narrow(cloud_path.wstring()));
-  o("hwdec", "auto-safe");  // hardware decoding when it is safe, software otherwise
+  // hardware decoding when it is safe, software otherwise (--weak-pc-test: the processor, as on a
+  // PC whose graphics card does not take the film's codec)
+  o("hwdec", weak_pc_test_ ? "no" : "auto-safe");
   o("hwdec-extra-frames", "4");          // leaner D3D11va pool (default 6): saves ~60 MB VRAM on 4K
   o("demuxer-max-bytes", "33554432");    // 32 MiB forward packet ring (default 150 MiB)
   o("demuxer-max-back-bytes", "12582912"); // 12 MiB back-seek ring (default 50 MiB)
@@ -777,11 +847,21 @@ bool App::start_engine() {
   // a lighter picture where the graphics are inside the processor or missing (device_tier.h);
   // a dedicated card keeps the engine's own quality
   engine_device_ = read_device_tier();
+  if (weak_pc_test_) {
+    // (1.5, 7/12) --weak-pc-test: the threads Windows lets Cue use (start /affinity in the .bat),
+    // at most 4, and integrated graphics: every lighter choice of device_tier.h, measured for real
+    DWORD_PTR mine = 0, all = 0;
+    int n = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &mine, &all)) for (; mine; mine &= mine - 1) ++n;
+    engine_device_.threads = std::clamp(n > 0 ? n : engine_device_.threads, 1, std::min(4, engine_device_.threads));
+    if (engine_device_.gpu == GpuTier::Full) engine_device_.gpu = GpuTier::Light;
+    log(std::string("weak PC test") + (weak_pc_test_ == 2 ? " (as before 7/12)" : "") + ": the processor decodes");
+  }
   for (const auto& r : render_options(engine_device_.gpu)) o(r.name, r.value);
   log(std::string("graphics ") + gpu_tier_name(engine_device_.gpu) + ", " + std::to_string(engine_device_.threads) + " threads");
   o("audio-client-name", "Cue");
   o("sub-auto", "fuzzy");
-  o("sub-file-paths", "subs;Subs;legendas;Legendas;legenda");
+  o("sub-file-paths", kSubFilePaths);  // (and a film's own folder in Cue's: kept_subs_for, at each opening)
   o("embeddedfonts", "yes");
   o("sub-fonts-dir", narrow(exe_dir() + L"\\fonts"));          // mpv 0.37+
   // The bundled fonts are already available through ~~/fonts. Updating the
@@ -789,11 +869,9 @@ bool App::start_engine() {
   auto shader_cache = data_dir_ / "shader-cache";
   CreateDirectoryW(shader_cache.c_str(), nullptr);
   o("gpu-shader-cache-dir", narrow(shader_cache.wstring()));
-  // subtitles: the language picked by hand last time, then Cue's own language, then Windows'
-  // region, then English (see track_lang.h). The sound: the film's own (its original, as it is
-  // flagged), unless a language was picked by hand before
+  // subtitles: Cue's own language, then Windows' region, then English (see track_lang.h). The
+  // sound: the film's own until Cue's choice (apply_media_tracks: the person's language first)
   o("slang", sub_languages());
-  if (!engine_cfg_.alang.empty()) o("alang", engine_cfg_.alang);
   // (which one a film opens with, on or off, is Cue's: auto_subs, once its tracks are known. 24/11:
   // the engine's "subs-with-matching-audio" turned off an English film's English subtitles for
   // a Brazilian, the English ones being only the last resort of the order)
@@ -828,6 +906,8 @@ bool App::start_engine() {
   // from the window's thread, which waited up to 42 ms for each answer, the author's log, 26/11)
   mpv_.observe("frame-drop-count", MPV_FORMAT_DOUBLE, O_DROPS);
   mpv_.observe("vo-delayed-frame-count", MPV_FORMAT_DOUBLE, O_DELAYED);
+  // (1.5, 7/12) and the decoder's own, where it may skip frames to keep up (film_framedrop)
+  mpv_.observe("decoder-frame-drop-count", MPV_FORMAT_DOUBLE, O_DEC_DROPS);
   mpv_.observe("sub-delay", MPV_FORMAT_DOUBLE, O_SUBDELAY);
   mpv_.observe("sub-visibility", MPV_FORMAT_FLAG, O_SUBVIS);
   mpv_.observe("idle-active", MPV_FORMAT_FLAG, O_IDLE);
@@ -859,6 +939,9 @@ bool App::start_engine() {
 void App::on_engine_ready(bool ok) {
   if (engine_thread_) { CloseHandle(engine_thread_); engine_thread_ = nullptr; }
   if (closing_app_) return;
+  engine_ready_at_ = now();
+  say_startup(ok);  // (1.5: the start's times in one line, app_measure.cpp)
+  if (engine_log_) SetTimer(hwnd_, T_USAGE, 5000, nullptr);  // (1.5: a line a minute, app_measure.cpp)
   if (!ok) {
     if (engine_err_.empty()) engine_err_ = i18n::key_name(str::engine_failed);
     engine_failed_ = true;
@@ -874,8 +957,10 @@ void App::on_engine_ready(bool ok) {
     static_cast<App*>(ctx)->wake_mpv();
   }, this);
   mpv_ok_ = true;
+  default_output_changed();  // (1.5: Windows' default sound output as the engine opens, see recover_audio)
   vol_now_ = engine_cfg_.volume;  // where the engine started (the volume's glides start from it)
   device_ = engine_device_;  // read on the engine thread; ours from here on
+  play_.in.picture_detail = device_.picture_detail();  // (1.5: the detail needs a graphics card)
   sub_syncer_.init(data_dir_.wstring(), hwnd_, WM_APP_SUB_SYNC, device_);  // (the subtitle's sync, 1.4.2)
   sync_tidy();  // (its corrected copies' rotation: sub_sync_cache.h)
   refresh_display_rate();    // the interface's picture rate for this graphics
@@ -887,6 +972,7 @@ void App::on_engine_ready(bool ok) {
     // (18h, 17/11, varredura: what Cue was started with is handed over like a file from Explorer: a
     // folder becomes the list of its media, in name order. Opened as it was, the engine made its own
     // list of the folder: the title said the folder's name, "next" did nothing, no recent was kept)
+    trace("the start's file handed over");  // (1.5, 7/12: the steps of a start with a film, with --log)
     if (pending_from_args_) { pending_from_args_ = false; handle_files({p}, true); }
     else open(p);
   }
@@ -950,7 +1036,8 @@ SIZE App::mini_client(bool smallest) const {
 
 RECT App::mini_rect(double ar, int corner) const {
   const double k = dpi_ / 96.0;
-  const int lng = (int)std::lround((audio_only_ ? 480 : 540) * k);  // big enough to watch, small enough to work beside
+  // big enough to watch, small enough to work beside (a song: its card's composition, mini_card_long)
+  const int lng = audio_only_ ? mini_card_long(dpi_, store_.ui_scale) : (int)std::lround(540 * k);
   int cw = ar >= 1 ? lng : (int)std::lround(lng * ar), ch = ar >= 1 ? (int)std::lround(lng / ar) : lng;
   cw = std::max(cw, (int)std::lround(200 * k)); ch = std::max(ch, (int)std::lround(150 * k));
   return mini_place(cw, ch, corner);
@@ -1095,9 +1182,10 @@ void App::mini_switch(bool entering) {
     set_pin(store_.mini_pinned);
     // no maximize while small: Windows' drag-to-the-top would blow the mini window up
     SetWindowLongPtrW(hwnd_, GWL_STYLE, GetWindowLongPtrW(hwnd_, GWL_STYLE) & ~(LONG_PTR)WS_MAXIMIZEBOX);
-    // (a film's late frames, for cue.log when it leaves; two waits on the engine, so never for a
-    // song, whose flight they used to hold up for nothing: its count is not logged)
-    mini_drops_ = mpv_ok_ && loaded_ && !audio_only_ ? mpv_.get_double("frame-drop-count", 0) + mpv_.get_double("vo-delayed-frame-count", 0) : 0;
+    // (a film's late frames, for cue.log when it leaves; never for a song: its count is not logged)
+    // (1.5, 7/12: the counts the engine already said, App::on_property. Asked here, they were two
+    // waits on the engine at the start of the flight, and two more at its end)
+    mini_drops_ = mpv_ok_ && loaded_ && !audio_only_ ? lost_frames() : 0;
     log("mini player on");
     play_.changed(now());
     play_.resize(cw_, ch_, s_);  // the bar becomes the mini player's at once, before the window shrinks
@@ -1123,7 +1211,7 @@ void App::mini_switch(bool entering) {
     set_pin(mini_was_pinned_);
     geom_.on = false;
     if (mpv_ok_ && loaded_ && !audio_only_) {  // how the picture kept up while small (cue.log)
-      double d = mpv_.get_double("frame-drop-count", 0) + mpv_.get_double("vo-delayed-frame-count", 0) - mini_drops_;
+      double d = lost_frames() - mini_drops_;
       log("mini player off (" + std::to_string((long long)std::max(0.0, d)) + " late or dropped frames)");
     } else log("mini player off");
     SetWindowPlacement(hwnd_, &mini_restore_);  // its old place and size (maximized again, if it was)
@@ -1387,7 +1475,7 @@ void App::say(const std::string& text) {
     // (centred on the window: the player's view could still have an older window's width, and the
     // toast stood to the left of a maximised home)
     if (play_.in.w != cw_ || play_.in.h != ch_) {
-      play_.set_base_scale(s_); play_.resize(cw_, ch_, play_scale(store_.ui_scale));
+      play_.in.whole_px = whole_size(store_.ui_scale); play_.set_base_scale(s_); play_.resize(cw_, ch_, view_scale());
       play_.move_over_home(home_.settings_anchor(), home_.settings_beside(), home_.settings_column());
     }
     play_.toast(text, nullptr, t);
@@ -1463,11 +1551,25 @@ void App::check_updates(bool manual) {
   show_update_state();
 }
 
+// (1.5, security) the latest release's page on GitHub, in the browser, and a word that it opened
+void App::update_page() {
+  log("update: the release's page instead (unsigned or not checked)");
+  const std::wstring url = L"https://github.com/" + widen(CUE_UPDATE_REPO) + L"/releases/latest";
+  if ((INT_PTR)ShellExecuteW(hwnd_, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32) say(tr(str::update_page));
+  else say(tr(str::update_download_failed));
+  show_update_state();
+}
+
 void App::start_update() {
   if (CUE_STORE_BUILD) return;  // never downloads or runs Cue-Setup.exe
   if(!CUE_OFFICIAL_BUILD) {say(tr(str::update_unofficial));return;}
   if(update_check_pending_) {upd_install_after_check_=true;return;}
   if (upd_ == Upd::Downloading || upd_ == Upd::Launching) return;
+  // (1.5, security) a release without the author's signature (forgotten, or the keys lost) is never
+  // downloaded and run by Cue: its page opens, and the person downloads it there, as the first time.
+  // (pull request #29, omnizs38) The same without GitHub's sha256 for the installer: the download
+  // could never be checked and stopped at once, with no way forward
+  if (!upd_rel_.asset_url.empty() && (upd_rel_.sig_url.empty() || upd_rel_.sha256.empty())) { update_page(); return; }
   if (upd_rel_.asset_url.empty()) {  // only the version is known: ask GitHub for the file first
     upd_install_after_check_ = true;
     upd_ = Upd::Idle;
@@ -1527,6 +1629,11 @@ void App::on_update(UpdateMsg* m) {
       break;
     case UpdateMsg::Failed:
       log("update failed: " + m->error);
+      // (1.5, security) downloaded whole but not signed by the author: deleted unrun (updater.cpp);
+      // the release's page instead, where the person decides, as with a first download. (The QA's
+      // local GitHub found it: this asked whether the message began with "signature", and it begins
+      // with "download: ", so a wrongly signed update said "couldn't download" and kept offering it)
+      if (upd_ == Upd::Downloading && m->not_signed) { upd_ = Upd::Available; update_page(); break; }
       if (upd_ == Upd::Downloading) { upd_ = Upd::Available; say(tr(str::update_download_failed)); }
       else if (upd_ == Upd::Checking || upd_install_after_check_) {
         upd_ = upd_rel_.version.empty() ? Upd::Idle : Upd::Available;
@@ -1601,6 +1708,44 @@ void App::drain_mpv() {
     timer.start(e);
     switch (e->event_id) {
       case MPV_EVENT_GET_PROPERTY_REPLY:
+        if (e->reply_userdata == kReplyFileSize) {
+          // (1.5) a film on the network: room for 15 s of it behind, so a step back is not asked of
+          // the network again (back_ring.h). Only this file (file-local), never less than before
+          const auto* pr = static_cast<const mpv_event_property*>(e->data);
+          if (e->error >= 0 && pr && pr->format == MPV_FORMAT_INT64 && pr->data && loaded_ && !audio_only_)
+            if (const int64_t bytes = back_ring::for_film(*static_cast<int64_t*>(pr->data), play_.in.dur); bytes > 0) {
+              mpv_.set_async("file-local-options/demuxer-max-back-bytes", std::to_string((long long)bytes));
+              trace("network film: " + std::to_string((long long)(bytes / back_ring::kMiB)) + " MiB kept behind for a step back");
+            }
+          break;
+        }
+        if (info_round_.mine(e->reply_userdata)) {
+          const auto* pr = static_cast<const mpv_event_property*>(e->data);
+          const bool ok = e->error >= 0 && pr && pr->data;
+          if (ok && pr->format == MPV_FORMAT_DOUBLE) info_round_.take_number(e->reply_userdata, true, *static_cast<double*>(pr->data));
+          else if (ok && pr->format == MPV_FORMAT_STRING) info_round_.take_text(e->reply_userdata, true, *static_cast<char**>(pr->data));
+          else if (file_info_ask::numeric((int)(e->reply_userdata - info_round_.id(0)))) info_round_.take_number(e->reply_userdata, false, 0);
+          else info_round_.take_text(e->reply_userdata, false, "");
+          break;
+        }
+        if (e->reply_userdata >= kReplyLanded && e->reply_userdata < kReplyLanded + (1ull << 24)) {
+          const auto* pr = static_cast<const mpv_event_property*>(e->data);
+          const bool ok = e->error >= 0 && pr && pr->format == MPV_FORMAT_DOUBLE && pr->data;
+          seek_landed_at(e->reply_userdata, ok ? *static_cast<double*>(pr->data) : -1);
+          break;
+        }
+        if (e->reply_userdata == kReplyAvGap) {
+          av_asked_ = false;
+          const auto* pr = static_cast<const mpv_event_property*>(e->data);
+          if (e->error >= 0 && pr && pr->format == MPV_FORMAT_DOUBLE && pr->data && time_at_ >= 0) {
+            // the picture's position brought to this moment (it came up to a frame ago)
+            const double v = last_time_ + std::clamp(now() - time_at_, 0.0, 0.1) * play_.in.speed;
+            if (clock_watch_.gap(now(), *static_cast<double*>(pr->data) - v, display_timed_steady()))
+              display_clock_untrusted("the picture stayed " + std::to_string((int)std::lround(-clock_watch_.last_gap() * 1000)) +
+                                      " ms ahead of the sound");
+          }
+          break;
+        }
         if (e->reply_userdata == kReplyHiddenTime) {
           time_asked_ = false;
           if (e->error >= 0 && !time_watched_) on_property(O_TIME, static_cast<mpv_event_property*>(e->data));
@@ -1809,6 +1954,9 @@ void App::drain_mpv() {
         }
         mpv_.set("sub-visibility", subs_on && !hold ? "yes" : "no");
         tracks_applied_ = false;
+        // (1.5, QA: the files loaded by hand for the last film are not this one's: they were kept
+        // from film to film, never emptied)
+        if (!music_reopening_) { audio_open_ = 0; hand_sid_ = hand_aid_ = -1; hand_sub_file_ = false; hand_sub_files_.clear(); lang_checked_.clear(); ++lang_job_; }
         if (!music_reopening_) { audio_want_ = 0; audio_lost_ = false; KillTimer(hwnd_, T_AUDIO_DEVICE); }  // another file: its own track
         if (music_reopening_) {
           // the same song again, for a new look: it continues where it was, and stays still
@@ -1846,6 +1994,18 @@ void App::drain_mpv() {
           // It may have become visible again while removal was queued.
           play_.layers[i].dirty = e->error >= 0 || play_.layers[i].visible;
           overlay_ack = true;
+        }
+        // (1.5, 6/12) "volume equilibrado" refused by the engine: said, and the film plays as it
+        // was (the switch keeps the person's choice; the next film, or turning it again, tries again)
+        if (e->reply_userdata == kReplyEvenVolume && e->error < 0) {
+          log("even volume: the engine refused the change (" + std::string(mpv_.api().error_string(e->error)) + ", code " +
+              std::to_string(e->error) + ")");
+          even_af_ = mpv_.get_string("af").find("cueeven") != std::string::npos;  // (what the engine has now)
+        }
+        if (e->reply_userdata == kReplySubAdd && e->error < 0) {
+          log("subtitle file not added: " + std::string(mpv_.api().error_string(e->error)));
+          play_.toast(tr(str::toast_sub_failed), nullptr, now());
+          ensure_anim();
         }
         if (e->reply_userdata == kReplyAudioAdd) {
           if (e->error < 0 && !pending_audio_file_.empty()) {
@@ -1895,6 +2055,11 @@ void App::drain_mpv() {
         }
         break;
       case MPV_EVENT_PLAYBACK_RESTART:
+        seek_clock_.landed(now());  // (1.5: the jump's picture is up, app_measure.cpp)
+        if (scrub_exact_busy_) {  // (1.5) the dragged frame is shown: the next one, if the hand moved on
+          scrub_exact_busy_ = false;
+          if (scrub_exact_next_ >= 0) { const double t = scrub_exact_next_; scrub_exact_next_ = -1; scrub_exact(t); }
+        }
         seek_landed();
         if (dip_stage_ == 2) { dip_stage_ = 3; dip_t0_ = now(); step_dip(dip_t0_); }  // (the skip's way back in)
         if (resume_keyframe_) { resume_keyframe_ = false; mpv_.set_async("hr-seek", "yes"); }  // (file-local: restored at unload too)
@@ -1928,15 +2093,28 @@ void App::drain_mpv() {
         if(!media_geometry_.shape().valid()) request_video_geometry();
         if (loaded_ && !first_frame_) {
           log("first video frame (open " + std::to_string((int)((now() - open_started_) * 1000)) + "ms)");
+          if (!first_open_said_ && first_open_at_ >= 0) {  // (1.5: the first file since the start, step by step)
+            first_open_said_ = true;
+            auto ms = [](double s) { return std::to_string((long long)std::llround(s * 1000)); };
+            log("first file since the start: " + std::string(pending_from_start_ ? "opened with Cue" : "opened later") + ", engine ready at +" +
+                ms(engine_ready_at_) + " ms, asked for at +" + ms(first_open_at_) + " ms, first picture at +" + ms(now()) + " ms");
+          }
           first_frame_ = true;
           background_warmup_.first_frame(now());
           try_start_iris();
+          if (!audio_only_) ask_file_info();  // (1.5, 7/12: the info page's answers, kept; file_info_ask.h)
+          if (!audio_only_) lang_check();     // (1.5, 9/12: a subtitle that names no language, read; text_lang.h)
         }
         break;
       case MPV_EVENT_SHUTDOWN: mpv_ok_ = false; break;
       case MPV_EVENT_LOG_MESSAGE: {
         auto* m = static_cast<mpv_event_log_message*>(e->data);
-        if (!m || !m->text || engine_warns_ >= 12) break;
+        if (!m || !m->text) break;
+        // (1.5) the engine says the sound and the picture parted while the display timed the film:
+        // twice in a file, and this screen times films by the sound from then on
+        if (std::strstr(m->text, "esynchron") && sync_sent_ == "display-resample" && loaded_ && !audio_only_ && ++desync_warns_ >= 2)
+          display_clock_untrusted("the engine saw the sound and the picture part twice");
+        if (engine_warns_ >= 12) break;
         std::string t = m->text;
         if (t.find("underrun") == std::string::npos && t.find("esynchron") == std::string::npos && t.find("too slow") == std::string::npos) break;
         while (!t.empty() && (t.back() == '\n' || t.back() == '\r')) t.pop_back();
@@ -1949,7 +2127,7 @@ void App::drain_mpv() {
   }
   if (news) poll_fast();  // the engine said something (more than its clock): the poll is at full pace again
   if (news) sync_track_changed();  // (another subtitle track or film: its own timing, 1.4.2)
-  if (mode_ == Mode::Play && next_advance_.return_home(media_idle_, loaded_)) go_home();
+  if (mode_ == Mode::Play && next_advance_.return_home(media_idle_, loaded_) && !(skip_hold_until_ > now())) go_home();
   if (processed > 128) wake_mpv(); // return to input between large event batches
   // a layer that changed while its previous picture was in flight goes out now
   if (overlay_ack) {
@@ -1997,6 +2175,14 @@ void App::on_property(uint64_t id, const mpv_event_property* p) {
       }
       in.time = dbl(in.time);
       last_time_ = in.time;
+      // (1.5) the film timed by the display, playing steadily: does it keep step with the clock?
+      time_at_ = now();
+      if (const bool steady = display_timed_steady(); clock_watch_.sample(now(), in.time, in.speed, steady))
+        display_clock_untrusted("the film ran ahead of the clock (" + std::to_string(clock_watch_.rate()).substr(0, 4) + "x)");
+      else if (steady && !av_asked_ && now() - av_asked_at_ >= 0.5) {  // and the picture against the sound
+        av_asked_at_ = now();
+        av_asked_ = mpv_.api().get_property_async(mpv_.handle(), kReplyAvGap, "audio-pts", MPV_FORMAT_DOUBLE) >= 0;
+      }
       if (what_until_ >= 0 && in.time >= what_until_ + 0.4) end_what(true);
       // A replacement can coalesce playback-restart notifications. A valid
       // advancing media clock after loading also releases the warmup gate.
@@ -2004,6 +2190,7 @@ void App::on_property(uint64_t id, const mpv_event_property* p) {
           p->format == MPV_FORMAT_DOUBLE && p->data) {
         first_frame_ = true;
         background_warmup_.first_frame(now());
+        if (!audio_only_) lang_check();
         // a file that does not say its frame rate: the decoder's own measure, once playing
         if (!audio_only_ && video_fps_ <= 0) { video_fps_ = mpv_.get_double("container-fps", 0); if (video_fps_ <= 0) video_fps_ = mpv_.get_double("estimated-vf-fps", 0); }
         if (!audio_only_) apply_smooth();
@@ -2012,11 +2199,22 @@ void App::on_property(uint64_t id, const mpv_event_property* p) {
       break;
     case O_DROPS: drops_ = dbl(0); break;
     case O_DELAYED: delayed_ = dbl(0); break;
-    case O_DUR:
+    case O_DEC_DROPS: dec_drops_ = dbl(0); break;
+    case O_DUR: {
+      const bool had = in.dur > 0;
+      if (had) info_round_.forget();  // (1.5, 7/12: a file still growing; the page asks again)
       { const double d = dbl(0); in.dur = std::isfinite(d) ? std::clamp(d, 0.0, 1e9) : 0.0; }
       refresh_skip_parts();  // (a chapter running to the end waits for the film's length)
+      // (1.5) subtitles online wait for the length too (a clip is never looked for): known after the tracks
+      if (!had && in.dur > 0 && loaded_ && tracks_applied_) online_consider();
+      if (!had && in.dur > 0) apply_even_volume();  // (1/12) its length decides: a clip never has it
+      // (1.5) a film on the network: its size, for the room kept behind it (back_ring.h). Windows
+      // says what kind of drive without asking it; the size comes from the engine, unwaited
+      if (!had && in.dur > 0 && loaded_ && !audio_only_ && network_path(path_))
+        mpv_.api().get_property_async(mpv_.handle(), kReplyFileSize, "file-size", MPV_FORMAT_INT64);
       if (loaded_ && in.dur > 0) store_.set_position(path_, last_time_, in.dur);
       break;
+    }
     case O_VOL:
       // (while it glides the engine reports every step: the bar and the saved volume keep the
       // place the person asked for)
@@ -2036,6 +2234,7 @@ void App::on_property(uint64_t id, const mpv_event_property* p) {
       break;
     case O_SID:
     case O_AID: {
+      info_round_.forget();  // (1.5, 7/12: the sound's answers are the last track's; the page asks again)
       std::string v = str();
       int64_t idv = (v.empty() || v == "no") ? 0 : std::atoll(v.c_str());
       // while tracks play together the engine reports none selected: aid keeps the last single
@@ -2053,18 +2252,14 @@ void App::on_property(uint64_t id, const mpv_event_property* p) {
       }
       (id == O_SID ? in.sid : in.aid) = idv;
       if (id == O_AID && idv > 0) audio_want_ = idv;  // the one to bring back if the device goes
-      // a choice made by hand (not the engine's pick at load) is remembered for the file,
-      // and its language becomes the preferred one for the next files
+      // (1.5, 9/12) a track is the person's choice only when they asked for it (a menu's row, the
+      // phone, a file they loaded): never because the engine reports it on later than a second
+      // after the opening (the sync's copy, a sound change, Cue's own picks did; Biel's films
+      // opened in Spanish after one of them). Kept for the file and its series, never for every film
       // (audio is never chosen "off" by hand: a "no" is the engine losing its device, not a choice)
-      if (loaded_ && tracks_applied_ && !amix_ && !(id == O_AID && idv == 0) && now() - loaded_at_ > 1.0 && what_until_ < 0 && now() - what_restored_at_ > 1.5 &&
-          !(id == O_SID && now() - sub_auto_at_ < 1.5)) {
-        if (RecentItem* r = store_.find(path_)) {
-          std::string lang;
-          for (auto& t : id == O_SID ? in.subs : in.audios) if (t.id == idv) lang = t.lang;
-          if (id == O_SID) { r->sid = idv; r->sid_lang = lang; if (!lang.empty()) store_.slang = lang; }
-          else { r->aid = idv; r->aid_lang = lang; if (!lang.empty()) store_.alang = lang; }
-          save_state();
-        }
+      if (loaded_ && tracks_applied_ && !amix_ && what_until_ < 0 && now() - what_restored_at_ > 1.5) {
+        if (id == O_SID) note_hand_sub(idv);
+        else if (idv > 0) note_hand_audio(idv);
       }
       break;
     }
@@ -2072,7 +2267,7 @@ void App::on_property(uint64_t id, const mpv_event_property* p) {
       // while the speed slider is held, the engine's echoes lag behind the hand: the hand wins
       if (!play_.dragging()) in.speed = dbl(1.0);
       break;
-    case O_HWDEC: hwdec_ = str(); break;
+    case O_HWDEC: hwdec_ = str(); apply_framedrop(); break;
     case O_VIDEO_PARAMS:
       request_video_geometry(); // read the complete CURRENT tuple, never merge scalar events
       break;
@@ -2148,14 +2343,19 @@ void App::on_property(uint64_t id, const mpv_event_property* p) {
         if (t.type == "audio") in.all_audio.push_back(t);
         if (t.type == "audio" && can_decode(t)) in.audios.push_back(t);  // (one the engine cannot play is not offered)
       }
+      read_track_langs();               // (1.5: the language Cue reads in each: tag, title, file name, words)
       sync_dress_copies(in.subs, ext);  // (a sync's corrected copy shows as the track it stands for)
       bool kind_changed = kind != in.kind;
       in.kind = kind;
-      if (loaded_ && ext > ext_subs_ && now() - loaded_at_ > 1.5) play_.toast("CC", "check", now(), true);  // CC ✓
+      // a subtitle came in (dragged in, found online): "legenda ligada" (1.5, 8/12: words, not "CC ✓")
+      if (loaded_ && ext > ext_subs_ && now() - loaded_at_ > 1.5) sub_notice(tr(str::toast_sub_on));
       ext_subs_ = ext;
       if (kind_changed && loaded_) apply_style();
       if (loaded_ && !tracks_applied_ && !all.empty()) apply_media_tracks();
+      if (!hand_sub_files_.empty() && in.sid > 0) note_hand_sub(in.sid);  // (a file loaded by hand, now a track)
+      if (loaded_ && first_frame_ && !audio_only_) lang_check();          // (one added later that names no language)
       if (!pending_audio_file_.empty()) adopt_added_audio();
+      if (!online_.list.empty()) online_view();  // (1.5) which version found online is the one on
       break;
     }
     case O_IDLE:
@@ -2186,14 +2386,14 @@ void App::on_property(uint64_t id, const mpv_event_property* p) {
   }
 }
 
-// Once the tracks of a file are known: give back the ones chosen for it last time, but only
-// if a track with that number still has the same language (a different file stays safe).
+// Once the tracks of a file are known: give back the ones chosen for it by hand (a track with that
+// number still in the same language: a different file stays safe), else the ones its series was
+// given by hand, else Cue's own (1.5, 9/12, Biel: "se o meu Windows está em português, o filme já
+// abre com o áudio em português, quando o filme tiver, e com a legenda em português, quando tiver")
 void App::apply_media_tracks() {
   tracks_applied_ = true;
   const RecentItem* r = store_.find(path_);
-  // nothing chosen by hand for this file's subtitles: Cue's own choice, once the sound is settled
-  // (on whichever way this returns)
-  struct Then { App* a; bool due; ~Then() { if (due) a->auto_subs(); } } then{this, !(r && r->sid >= 0) && !audio_only_};
+  audio_open_ = play_.in.aid;
   // all the tracks together: when chosen for this file before, or when the file is plainly a
   // recording in parts and nothing was chosen for it yet (said once, changed in the audio menu)
   if (play_.in.audios.size() >= 2) {
@@ -2209,51 +2409,280 @@ void App::apply_media_tracks() {
       }
       if (r->aid_lang.empty() || ids.size() >= 2) {
         set_audio_mix(r->aid_lang.empty() ? all_audio_ids() : ids, false);
-        pick_subs_only(r);
+        subs_at_open(r);
+        online_consider();
         return;
       }
     }
-    if ((!r || r->aid < 0) && looks_like_multitrack_recording(play_.in.audios)) {  // (only tracks it can play: see O_TRACKS)
+    if ((!r || r->aid < 0) && looks_like_multitrack_recording(play_.in.audios, narrow(std::filesystem::path(widen(path_)).filename().wstring()))) {  // (only tracks it can play: see O_TRACKS)
       set_audio_mix(all_audio_ids(), false);
       say(i18n::format(str::audio_mixed, {{"n", std::to_string(play_.in.audios.size())}}));
-      if (r) { pick_subs_only(r); }
+      subs_at_open(r);
+      online_consider();
       return;
     }
   }
-  if (!r) return;
-  auto pick = [&](const std::vector<Track>& v, int64_t want, const std::string& lang, const char* prop) {
-    if (want < 0) return;
-    if (want == 0) { mpv_.set_async(prop, "no"); return; }
-    for (auto& t : v)
-      if (t.id == want && t.lang == lang) { mpv_.set_async(prop, std::to_string(want)); return; }
-  };
-  pick(play_.in.subs, r->sid, r->sid_lang, "sid");
-  if (!audio_only_ && r->aid > 0) pick(play_.in.audios, r->aid, r->aid_lang, "aid");  // never "no audio" from memory
+  // the sound: chosen for this file by hand, else its series', else the person's language
+  // (Brazil's before one naming no region; Portugal's is another one: Biel, 9/12), else the
+  // file's own default (its original, as a rule); never a commentary
+  if (!audio_only_ && !play_.in.audios.empty()) {
+    int64_t aid = 0;
+    if (r && r->aid > 0)
+      for (const Track& t : play_.in.audios) if (t.id == r->aid && t.lang == r->aid_lang) aid = t.id;
+    const Store::SeriesLang* series = store_.series_for(path_);
+    if (!aid && series && !series->alang.empty()) aid = track_lang::choose_audio_like(play_.in.audios, series->alang);
+    if (!aid) aid = track_lang::choose_audio(play_.in.audios, my_languages());
+    if (aid > 0) {
+      audio_open_ = aid;
+      if (aid != play_.in.aid) {
+        mpv_.set_async("aid", std::to_string(aid));
+        std::string l;
+        for (const Track& t : play_.in.audios) if (t.id == aid) l = t.lang_seen;
+        trace("sound chosen: track " + std::to_string(aid) + (l.empty() ? "" : " (" + l + ")"));
+      }
+    }
+  }
+  if (!audio_only_) subs_at_open(r);
+  else if (r) pick_subs_only(r);
+  online_consider();
 }
 
-// A film with no subtitle chosen for it by hand: on, in the person's order, unless it is heard in
-// their own language (dubbed, or made there): then only a forced track, or none (track_lang.h)
-void App::auto_subs() {
+// The subtitle a film opens with: the one chosen for it by hand (a track gone, or a copy of the
+// sync's that is not there yet, and Cue chooses: it used to leave the engine's own pick, 9/12),
+// a file chosen by hand that is not loaded (Cue's own folder) added again, else the series' choice,
+// else Cue's own (auto_subs)
+void App::subs_at_open(const RecentItem* r) {
+  const int64_t mine = remembered_sub(const_cast<RecentItem*>(r));
+  if (mine == 0) { mpv_.set_async("sid", "no"); return; }
+  if (mine > 0) { if (mine != play_.in.sid) mpv_.set_async("sid", std::to_string(mine)); return; }
+  if (mine == -2 && r && !r->sid_file.empty()) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(std::filesystem::path(widen(r->sid_file)), ec)) {
+      sub_auto_at_ = now();
+      mpv_.cmd({"sub-add", r->sid_file, "select"});
+      trace("subtitles chosen: the file chosen for this film");
+      return;
+    }
+  }
   if (play_.in.subs.empty()) return;
-  const RecentItem* r = store_.find(path_);
-  int64_t aid = r && r->aid > 0 ? r->aid : play_.in.aid;
-  std::string heard;
-  for (const Track& t : play_.in.audios) if (t.id == aid || (aid <= 0 && t.selected)) { heard = t.lang; break; }
+  if (const Store::SeriesLang* series = store_.series_for(path_)) {
+    const int64_t id = track_lang::series_sub(series->has_sub, series->slang, series->skind, play_.in.subs);
+    if (id >= 0) {
+      sub_auto_at_ = now();
+      if (id != play_.in.sid) mpv_.set_async("sid", id == 0 ? std::string("no") : std::to_string(id));
+      trace(std::string("subtitles chosen: ") + (id == 0 ? "none" : "track " + std::to_string(id)) + ", as for the series");
+      return;
+    }
+  }
+  auto_subs();
+}
+
+// -1 nothing chosen by hand for the file, 0 none, -2 chosen and not among its tracks now, else the track
+int64_t App::remembered_sub(const RecentItem* r) {
+  if (!r || r->sid < 0) return -1;
+  if (r->sid == 0) return 0;
+  const auto& subs = play_.in.subs;
+  if (!r->sid_file.empty()) {
+    const std::string want = normalize_path(r->sid_file);
+    for (const Track& t : subs) if (t.stands_for == "file:" + want) return t.id;  // (its corrected copy)
+    for (const Track& t : subs) if (t.external && normalize_path(t.external_file) == want) return t.id;
+    return -2;
+  }
+  const std::string key = "id:" + std::to_string(r->sid) + ":" + r->sid_lang;
+  for (const Track& t : subs) if (t.stands_for == key) return t.id;
+  for (const Track& t : subs) if (!t.external && t.id == r->sid && t.lang == r->sid_lang) return t.id;
+  // (kept before 1.5: a file's track by its number alone)
+  for (const Track& t : subs) if (t.external && t.stands_for.empty() && t.id == r->sid && t.lang == r->sid_lang) return t.id;
+  return -2;
+}
+
+std::vector<std::string> App::my_languages() const {
   wchar_t loc[LOCALE_NAME_MAX_LENGTH] = {};
   GetUserDefaultLocaleName(loc, LOCALE_NAME_MAX_LENGTH);
-  const std::vector<std::string> mine = {i18n::tag(i18n::language()), narrow(loc)};
-  const int64_t id = track_lang::choose_sub(play_.in.subs, heard, sub_languages(), mine);
+  return track_lang::people(i18n::tag(i18n::language()), narrow(loc));
+}
+
+// A film with no subtitle chosen for it or its series by hand: on, in the person's language,
+// unless it is heard in it (dubbed, or made there): then only a forced track, or none; else
+// English; else the file's default; else none (track_lang.h)
+void App::auto_subs() {
+  if (play_.in.subs.empty()) return;
+  const int64_t aid = audio_open_ > 0 ? audio_open_ : play_.in.aid;
+  std::string heard;
+  for (const Track& t : play_.in.audios) if (t.id == aid || (aid <= 0 && t.selected)) { heard = t.lang_seen; break; }
+  const std::vector<std::string> mine = my_languages();
+  const bool dubbed = sub_fetch::name_says_mine(narrow(std::filesystem::path(widen(path_)).filename().wstring()), mine.front());
+  const bool own = track_lang::heard_mine(heard, mine, dubbed);
+  const int64_t id = track_lang::choose_sub(play_.in.subs, own, mine);
+  trace(std::string("subtitles chosen: ") + (id == 0 ? "none" : "track " + std::to_string(id)) + (heard.empty() ? "" : ", sound in " + heard) + (own ? " (theirs)" : ""));
   if (id == play_.in.sid) return;
   sub_auto_at_ = now();  // (the engine's echo of it is Cue's choice, not the person's)
   mpv_.set_async("sid", id == 0 ? std::string("no") : std::to_string(id));
-  trace(std::string("subtitles chosen: ") + (id == 0 ? "none" : "track " + std::to_string(id)) + (heard.empty() ? "" : ", sound in " + heard));
 }
 
 void App::pick_subs_only(const RecentItem* r) {
-  if (r->sid == 0) mpv_.set_async("sid", "no");
-  else if (r->sid > 0)
-    for (auto& t : play_.in.subs)
-      if (t.id == r->sid && t.lang == r->sid_lang) { mpv_.set_async("sid", std::to_string(r->sid)); break; }
+  const int64_t mine = remembered_sub(const_cast<RecentItem*>(r));
+  if (mine == 0) mpv_.set_async("sid", "no");
+  else if (mine > 0) mpv_.set_async("sid", std::to_string(mine));
+}
+
+// ── (1.5, 9/12) the person's choices ──
+void App::note_hand_sub(int64_t sid) {
+  if (sid < 0) return;
+  bool theirs = hand_sid_ >= 0 && sid == hand_sid_;
+  const Track* track = nullptr;
+  for (const Track& t : play_.in.subs) if (t.id == sid) track = &t;
+  if (!theirs && track && !hand_sub_files_.empty() && track->external) {
+    const std::string f = normalize_path(track->external_file);
+    for (size_t i = 0; i < hand_sub_files_.size(); ++i)
+      if (hand_sub_files_[i] == f || (!track->stands_for.empty() && track->stands_for == "file:" + hand_sub_files_[i])) {
+        hand_sub_files_.erase(hand_sub_files_.begin() + (long)i);
+        theirs = true;
+        break;
+      }
+  }
+  if (!theirs) return;
+  hand_sid_ = -1;
+  hand_sub_file_ = true;
+  if (sid == 0) {
+    if (RecentItem* r = store_.find(path_)) { r->sid = 0; r->sid_lang.clear(); r->sid_file.clear(); }
+    store_.series_sub_none(path_, (int64_t)std::time(nullptr));
+    save_state();
+    return;
+  }
+  if (track) remember_sub(*track);
+}
+
+void App::remember_sub(const Track& t) {
+  RecentItem* r = store_.find(path_);
+  if (!r) return;
+  // a sync's corrected copy: the track it stands for (its number in the next opening is another)
+  if (t.stands_for.rfind("id:", 0) == 0) {
+    const std::string k = t.stands_for.substr(3);
+    const size_t c = k.find(':');
+    r->sid = std::atoll(k.substr(0, c).c_str());
+    r->sid_lang = c == std::string::npos ? std::string() : k.substr(c + 1);
+    r->sid_file.clear();
+  } else if (t.stands_for.rfind("file:", 0) == 0) {
+    r->sid = t.id;
+    r->sid_lang = t.lang;
+    r->sid_file = t.stands_for.substr(5);
+  } else {
+    r->sid = t.id;
+    r->sid_lang = t.lang;
+    r->sid_file = t.external ? normalize_path(t.external_file) : std::string();
+  }
+  if (Store::SeriesLang* l = store_.series_touch(path_, (int64_t)std::time(nullptr))) {
+    l->has_sub = true;
+    l->slang = t.lang_seen;
+    l->skind = track_lang::sub_kind_of(t);
+  }
+  trace("subtitle chosen by hand: track " + std::to_string(t.id) + (t.lang_seen.empty() ? "" : " (" + t.lang_seen + ")"));
+  save_state();
+}
+
+void App::note_hand_audio(int64_t aid) {
+  if (aid <= 0 || hand_aid_ < 0 || aid != hand_aid_) return;
+  hand_aid_ = -1;
+  for (const Track& t : play_.in.audios) if (t.id == aid) remember_audio(t);
+}
+
+void App::remember_audio(const Track& t) {
+  RecentItem* r = store_.find(path_);
+  if (!r) return;
+  r->aid = t.id;
+  r->aid_lang = t.lang;
+  if (!t.lang_seen.empty())
+    if (Store::SeriesLang* l = store_.series_touch(path_, (int64_t)std::time(nullptr))) l->alang = t.lang_seen;
+  trace("sound chosen by hand: track " + std::to_string(t.id) + (t.lang_seen.empty() ? "" : " (" + t.lang_seen + ")"));
+  save_state();
+}
+
+// every track's language as Cue reads it, the words read in an earlier opening included
+void App::read_track_langs() {
+  const RecentItem* r = store_.find(path_);
+  auto heard = [&](const std::string&, const Track& t) -> std::string {
+    if (!r) return {};
+    const std::string key = !t.stands_for.empty() ? t.stands_for : t.external ? "file:" + normalize_path(t.external_file) : "id:" + std::to_string(t.id) + ":" + t.lang;
+    for (const auto& [k, v] : r->heard) if (k == key) return v;
+    return {};
+  };
+  track_lang::read(play_.in.subs, path_, heard);
+  track_lang::read(play_.in.audios, path_, heard);
+  track_lang::read(play_.in.all_audio, path_, heard);
+}
+
+// The words of the subtitle tracks that name no language, or two (a tag and a title that disagree,
+// a file named without one): a file's first 64 KB, a track's first 60 lines through the film's
+// index (sub_ref.h: first_words), read on another thread once the picture is up; text_lang.h says
+// the language. Each track once an opening; what it found is kept for the file (RecentItem::heard)
+void App::lang_check() {
+  if (!loaded_ || !tracks_applied_ || audio_only_) return;
+  struct Ask { std::string key, file; int number = -1; };
+  std::vector<Ask> asks;
+  for (const Track& t : play_.in.subs) {
+    if (!t.lang_doubt || !t.stands_for.empty()) continue;
+    const bool text = t.external || t.codec == "subrip" || t.codec == "ass" || t.codec == "ssa" || t.codec == "webvtt" || t.codec == "mov_text" || t.codec == "text";
+    if (!text) continue;  // (pictures: nothing to read)
+    const std::string key = t.external ? "file:" + normalize_path(t.external_file) : "id:" + std::to_string(t.id) + ":" + t.lang;
+    if (std::find(lang_checked_.begin(), lang_checked_.end(), key) != lang_checked_.end()) continue;
+    lang_checked_.push_back(key);
+    Ask a;
+    a.key = key;
+    if (t.external) a.file = t.external_file;
+    else if (t.src_id >= 0) a.number = (int)t.src_id;
+    else continue;
+    asks.push_back(a);
+  }
+  if (asks.empty()) return;
+  const uint64_t job = ++lang_job_;
+  const std::string film = path_;
+  try {
+    start_detached([asks, job, film, hwnd = hwnd_, this] {
+      std::vector<std::pair<std::string, std::string>> found;
+      for (const Ask& a : asks) {
+        std::string words;
+        if (!a.file.empty()) {
+          std::ifstream f(std::filesystem::path(widen(a.file)), std::ios::binary);
+          if (f) { words.resize(65536); f.read(words.data(), (std::streamsize)words.size()); words.resize((size_t)f.gcount()); }
+        } else {
+          words = subref::first_words(film, a.number, 60);
+        }
+        const text_lang::Guess g = text_lang::guess(words);
+        found.emplace_back(a.key, g.lang);
+      }
+      auto* f = new std::function<void()>([this, job, film, found] { lang_heard(job, film, found); });
+      if (!PostMessageW(hwnd, WM_APP_FILE_KINDS, 0, (LPARAM)f)) delete f;
+    });
+  } catch (...) {}
+}
+
+void App::lang_heard(uint64_t job, const std::string& film, const std::vector<std::pair<std::string, std::string>>& found) {
+  if (job != lang_job_ || film != path_ || !loaded_) return;
+  RecentItem* r = store_.find(path_);
+  bool any = false;
+  for (const auto& [key, lang] : found) {
+    trace("subtitle's words: " + key + " -> " + (lang.empty() ? "unsure" : lang));
+    if (lang.empty() || !r) continue;
+    bool kept = false;
+    for (auto& [k, v] : r->heard) if (k == key) { v = lang; kept = true; }
+    if (!kept) {
+      r->heard.emplace_back(key, lang);
+      if (r->heard.size() > 32) r->heard.erase(r->heard.begin());
+    }
+    any = true;
+  }
+  if (!any) return;
+  save_state();
+  read_track_langs();    // (a sync's copy as the track it stands for)
+  ++play_.in.tracks_revision;
+  play_.changed(now());  // (the menu names them by what they say)
+  ensure_anim();
+  // Cue's own choice made again with what the words said, unless the person chose (for this film,
+  // its series, or just now): a track that said "spa" and speaks Portuguese is the Portuguese one
+  if (hand_sub_file_ || remembered_sub(r) != -1) return;
+  if (const Store::SeriesLang* series = store_.series_for(path_); series && series->has_sub) return;
+  auto_subs();
 }
 
 // One track, heard on its own. Coming out of a mix the engine may still think this track is the
@@ -2276,6 +2705,7 @@ void App::add_audio_file() {
   // (the engine adds the file once more on every audio-add: the menu listed it twice)
   for (const auto& t : play_.in.audios)
     if (t.external && same_file_path(t.external_file, f[0])) {
+      hand_aid_ = t.id;
       if (!t.selected) select_audio(t.id);
       play_.announce_audio(now());
       play_.changed(now());
@@ -2292,6 +2722,33 @@ void App::add_audio_file() {
     pending_audio_file_.clear();
     play_.toast(tr(str::toast_audio_failed), nullptr, now());
     ensure_anim();
+  }
+}
+
+// Subtitle files chosen by hand (the menu's "carregar legenda", or dropped on the film). (1.5,
+// 11/12) a file already loaded is chosen again instead of a copy of it: the engine adds it once
+// more on every sub-add, and the menu listed "pt-BR.srt 1" and "pt-BR.srt 2" (Biel's PC). Its
+// synced copy stands for it too.
+void App::add_sub_files(const std::vector<std::string>& files) {
+  for (const auto& s : files) {
+    const std::string want = normalize_path(s);
+    const Track* had = nullptr;
+    for (const auto& t : play_.in.subs)
+      if (t.external && (normalize_path(t.external_file) == want || t.stands_for == "file:" + want)) { had = &t; break; }
+    if (had) {
+      hand_sid_ = had->id;
+      select_subtitle(had->id);
+      continue;
+    }
+    hand_sub_files_.push_back(want);
+    // "CC ✓" comes from the track list. (1.5, 13/12) a file that is not a subtitle (a film, a
+    // document chosen in "carregar legenda") was refused by the engine without a word: said now,
+    // as the sound's "carregar áudio" does (kReplySubAdd)
+    if (mpv_.cmd({"sub-add", s, "select"}, kReplySubAdd) < 0) {
+      log("subtitle file not added");
+      play_.toast(tr(str::toast_sub_failed), nullptr, now());
+      ensure_anim();
+    }
   }
 }
 
@@ -2332,6 +2789,7 @@ void App::adopt_added_audio() {
       std::snprintf(end, sizeof end, "%.3f", play_.in.dur);
       mpv_.set_async("file-local-options/end", end);
     }
+    hand_aid_ = t.id;  // (a sound the person loaded)
     select_audio(t.id);
     play_.announce_audio(now());
     play_.changed(now());
@@ -2366,7 +2824,12 @@ void App::apply_chapters() {
 void App::recover_audio() {
   if (!loaded_ || play_.in.audios.empty()) { audio_lost_ = false; return; }
   if (!audio_lost_) {
-    if (!ao_.empty()) { log("sound devices changed: output reopened"); mpv_.cmd({"ao-reload"}); }
+    // (1.5) only when Windows' default output moved: a change in the list that leaves it where it
+    // was (a screen's HDMI sound sleeping or waking, a second device paired) reopened the sound for
+    // nothing, a short gap in the film. The engine follows a new default by itself too; this reopen
+    // stays for the cases it did not (16/11)
+    if (!ao_.empty() && default_output_changed()) { log("sound devices changed: output reopened"); mpv_.cmd({"ao-reload"}); }
+    else if (!ao_.empty()) log("sound devices changed: the default output stayed, nothing reopened");
     return;
   }
   const std::string aid = mpv_.get_string("aid");
@@ -2613,6 +3076,7 @@ void App::audio_switch_restart() {
 // under the person's volume). Paused, nothing to hear: the jump is immediate.
 void App::seek_soft(std::vector<std::string> cmd) {
   auto& f = seek_fade_;
+  flush_in_place();  // ("volume equilibrado" changing under its own fade: its command goes first)
   if (!mpv_ok_ || play_.in.paused || audio_switch_.stage) { cancel_seek_fade(); set_switch_gain(1); mpv_.cmd_vec(cmd); return; }
   if (f.stage == 2) { f.t0 = now(); mpv_.cmd_vec(cmd); return; }  // already silent, waiting: the newer place wins
   if (f.stage == 3) f.t0 = now() - (1 - switch_gain_) * 0.008;  // breathing in: back out from where it is
@@ -2622,18 +3086,57 @@ void App::seek_soft(std::vector<std::string> cmd) {
   step_seek_fade(now());
 }
 
+// (1.5) "volume equilibrado" turned on or off while a film plays: the engine rebuilds its sound's
+// filters, which cuts the wave where it is. Under a fade of its own (down over 160 ms, the change,
+// a moment of silence, back over 450 ms: a breath, Biel 1/12), never at full level. Paused, or with
+// another fade or a track switch at work, nothing is heard: the change goes at once. Where it acts
+// is the person's choice (7/12, EvenWhere): "smart", as always, films and episodes only, never a
+// clip (under kEvenMinMinutes: a music video or a trailer keeps its own dynamics) nor a song
+bool App::even_wanted() const {
+  return store_.even_volume && even_applies(even_where_of(store_.even_where), audio_only_, audio_only_ ? 0.0 : play_.in.dur);
+}
+
+void App::apply_even_volume() {
+  if (!mpv_ok_ || !loaded_ || mode_ != Mode::Play) return;  // (a file that opens takes it in on_preloaded)
+  const bool want = even_wanted();
+  if (want == even_af_) return;
+  // (a song's chain keeps its light's meter in front: song_af)
+  std::vector<std::string> cmd{"set", "file-local-options/af", audio_only_ ? song_af(light_meter_, want) : want ? even_volume_af() : ""};
+  if (audio_only_) light_latency_ += want ? kEvenLookaheadSong : -kEvenLookaheadSong;  // (its look-ahead: the light keeps with the sound)
+  even_af_ = want;
+  log(std::string("even volume ") + (even_af_ ? "on" : "off"));
+  auto& f = seek_fade_;
+  if (play_.in.paused || play_.in.muted || audio_switch_.stage || f.stage) { mpv_.cmd_vec(cmd, kReplyEvenVolume); return; }
+  f.stage = 1;
+  f.t0 = now();
+  f.in_place = true;
+  f.cmd = std::move(cmd);
+  step_seek_fade(now());
+}
+
 bool App::step_seek_fade(double t) {
   auto& f = seek_fade_;
   if (!mpv_ok_) { f = {}; KillTimer(hwnd_, T_SEEK_FADE); return false; }
   const auto step = f.step(t);
   if (step.gain >= 0) set_switch_gain(step.gain);
-  if (step.dispatch) { mpv_.cmd_vec(f.cmd); f.cmd.clear(); }
+  if (step.dispatch) { mpv_.cmd_vec(f.cmd, f.in_place ? kReplyEvenVolume : 0); f.cmd.clear(); }
   if (const auto delay = f.timer_ms()) SetTimer(hwnd_, T_SEEK_FADE, delay, nullptr);
   else KillTimer(hwnd_, T_SEEK_FADE);
   return f.stage != 0;
 }
 
+// (1.5) a filter change still on its way out (apply_even_volume) is sent now, before a jump, a new
+// file or a cancel takes the fade over: the setting and the engine never disagree
+void App::flush_in_place() {
+  auto& f = seek_fade_;
+  if (!f.in_place) return;
+  if (f.stage == 1 && !f.cmd.empty() && mpv_ok_) mpv_.cmd_vec(f.cmd, kReplyEvenVolume);
+  f.cmd.clear();
+  f.in_place = false;
+}
+
 void App::cancel_seek_fade(bool restore) {
+  flush_in_place();
   const bool active = seek_fade_.stage != 0;
   seek_fade_ = {};
   KillTimer(hwnd_, T_SEEK_FADE);
@@ -2759,6 +3262,44 @@ void App::set_audio_mix(std::vector<int64_t> ids, bool remember) {
     }
   play_.changed(now());
   remote_publish();
+}
+
+// (1.5, Biel 6/12; track_mix.h) The sound helper compared a recording's tracks while its first
+// played alone. The first holds the others (or they were silent): nothing changes. It does not
+// hold some: those come in with it, through the same change as choosing them in the audio menu.
+// Could not tell (a helper that broke): all of them, as before 1.5. Nothing happens when another
+// file plays now or the person chose a track meanwhile.
+void App::mix_answer(const TrackMixFinder::Answer& a) {
+  const MixWait w = mix_wait_;
+  if (a.gen != w.gen || a.path != w.path) return;  // (an older request)
+  mix_wait_.path.clear();
+  const bool here = mode_ == Mode::Play && loaded_ && path_ == w.path && !audio_only_ && !w.parts.empty();
+  const RecentItem* r = store_.find(path_);
+  const bool untouched = here && !amix_ && play_.in.aid == w.parts[0] && (!r || r->aid < 0);
+  std::vector<int64_t> ids;
+  std::string said;
+  if (a.verdict.known && a.verdict.held.size() == w.parts.size()) {
+    std::string ratios;
+    for (size_t k = 1; k < a.verdict.ratio.size(); ++k) {
+      char b[24];
+      std::snprintf(b, sizeof b, "%s%.2f", k > 1 ? "," : "", a.verdict.ratio[k]);
+      ratios += b;
+    }
+    for (int k : a.verdict.plays()) ids.push_back(w.parts[(size_t)k]);
+    said = ids.size() == 1 ? "the first holds the others: it plays alone" : std::to_string(ids.size()) + " play together";
+    said += " (ratios " + ratios + ")";
+  } else if (a.code == 0 && a.verdict.held.size() == w.parts.size()) {
+    said = "the other tracks were silent: the first plays alone";
+  } else {
+    ids = w.parts;
+    said = "could not compare (" + a.why + "): all play together";
+  }
+  log("multitrack: " + std::to_string(w.parts.size()) + " tracks, " + said + ", in " + std::to_string(a.ms) + " ms" +
+      (untouched ? std::string() : ", not applied (another file, or a track chosen)"));
+  if (untouched && ids.size() >= 2) {
+    set_audio_mix(ids, false);
+    audio_switch_.opening_mix = false;  // (the soft change of the audio menu, not the opening's)
+  }
 }
 
 // The mix is this file's: the next one starts plain (and finds its own tracks).
@@ -3094,9 +3635,35 @@ void App::taskbar_command(UINT id) {
 // The engine's own remedy is to ask its demuxer for an earlier time (hr-seek-demuxer-offset),
 // decoding forward from there: tried only when a step lands late, doubled up to 16 s, and the
 // file keeps it (decoding a few seconds more per step, only in such files)
+// (1.5) the exact frame under a slow or resting hand on the timeline: no fade (the hand is still on
+// it; its own jump on release has one), one at a time, the latest place waiting
+void App::scrub_exact(double t) {
+  if (!mpv_ok_ || !loaded_) return;
+  if (scrub_exact_busy_ && now() - scrub_exact_at_ < 1.0) { scrub_exact_next_ = t; return; }  // (1 s: a restart never seen)
+  seek_goal_ = -1;
+  light_sample_.invalidate(); music_light_.discard_readings();
+  cancel_audio_switch();
+  seek_dispatch_.clear_pending();  // (a keyframe one still waiting is older than this)
+  scrub_exact_busy_ = mpv_.cmd({"seek", std::to_string(t), "absolute+exact"}) >= 0;
+  scrub_exact_at_ = now();
+}
+
+// (1.5, 7/12) The place is asked for, not waited for: read at the restart, the answer held the window
+// while the engine was busiest (it had just jumped). The author's cue.log, 5/12: "the window waited
+// 11ms on the engine: get time-pos" at three of the ten steps of a 4K film. The answer comes a
+// moment later (seek_landed_at); only the latest restart's counts, and only while it is still the
+// latest step's (another arrow asked meanwhile lands on its own).
 void App::seek_landed() {
   if (seek_goal_ < 0) return;
-  const double at = mpv_.get_double("time-pos", -1);
+  landed_serial_ = seek_serial_;
+  landed_request_ = kReplyLanded + (++landed_seq_ & 0xFFFFFFull);
+  if (mpv_.api().get_property_async(mpv_.handle(), landed_request_, "time-pos", MPV_FORMAT_DOUBLE) < 0) seek_goal_ = -1;
+}
+
+void App::seek_landed_at(uint64_t request, double at) {
+  if (request != landed_request_) return;  // an older restart's answer
+  landed_request_ = 0;
+  if (seek_goal_ < 0 || landed_serial_ != seek_serial_) return;  // not the arrows' any more, or a newer step
   if (at < 0) { seek_goal_ = -1; return; }
   const double late = at - seek_goal_;
   {
@@ -3328,7 +3895,7 @@ void App::card_art_prefetch() {
     a.id = item->id;
     a.job = request_cover_art(request_cover(item->path), side);
   };
-  ahead(ahead_next_, queue_following());
+  ahead(ahead_next_, queue_next_chosen());
   ahead(ahead_prev_, shuffle_previous());
 }
 
@@ -3583,9 +4150,25 @@ void App::reopen_song() {
 // film is timed by the display (display-resample): the engine silently ignores it otherwise, so
 // a film with smoothing on is timed that way whatever its size (big films are otherwise timed by
 // the sound, which draws fewer pictures).
+// (1.5, 7/12) the decoder may skip what nothing else needs when it falls behind the sound: only
+// for a film the processor decodes on a PC of 8 threads or fewer (film_framedrop, device_tier.h).
+// Told to the engine when its decoder is known (hwdec-current), when the film's clock changes
+// (send_sync) and at every file; the same value
+// is never sent twice. A PC with more threads, or the graphics card decoding, keeps the engine's own.
+void App::apply_framedrop() {
+  if (!mpv_ok_) return;
+  const std::string want = loaded_ && weak_pc_test_ != 2 ? film_framedrop(device_, audio_only_, hwdec_, sync_sent_) : "vo";
+  if (want == framedrop_sent_) return;
+  framedrop_sent_ = want;
+  mpv_.set_async("framedrop", want);
+  if (want != "vo") log("frames: the processor decodes this film on " + std::to_string(device_.threads) + " threads: the decoder may skip frames to keep up with the sound");
+  else trace("frames: the engine's own frame dropping");
+}
+
 void App::apply_smooth() {
   const double hz = pacer_.interval() > 0 ? 1.0 / pacer_.interval() : 60.0;
-  const bool helps = !audio_only_ && cadence_uneven(video_fps_, hz) && device_.allow_smooth_motion();
+  // (1.5) never on a screen whose clock ran a film ahead of its sound: smoothing needs that clock
+  const bool helps = !audio_only_ && cadence_uneven(video_fps_, hz) && device_.allow_smooth_motion() && display_clock_trusted();
   play_.in.smooth_available = helps;
   play_.in.smooth_motion = store_.smooth_motion;
   const bool want = helps && store_.smooth_motion && !on_battery();
@@ -3611,9 +4194,55 @@ void App::send_sync() {
   if (!mpv_ok_ || audio_only_) return;
   if (!sync_decided_ && !smooth_on_ && !film_idle_) return;  // nothing to say before the film's size is known
   std::string s = film_idle_ ? "audio" : smooth_on_ ? "display-resample" : video_sync_.empty() ? "display-resample" : video_sync_;
+  if (s == "display-resample" && !display_clock_trusted()) s = "audio";  // (1.5: see display_clock_untrusted)
   if (s == sync_sent_) return;
   sync_sent_ = s;
   mpv_.set_async("file-local-options/video-sync", s);
+  apply_framedrop();  // (1.5, 7/12: only with the sound's clock, film_framedrop)
+}
+
+// (1.5) A film timed by the display, playing steadily: what the clock's watch looks at
+bool App::display_timed_steady() const {
+  return loaded_ && first_frame_ && !play_.in.paused && !audio_only_ && sync_sent_ == "display-resample" && seek_hold_ < 0 &&
+         !play_.dragging();
+}
+
+// (1.5) This window's screen, as the clock's trust is kept: its device name and refresh rate (the
+// same panel at another rate is another clock)
+std::string App::display_key() const {
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof mi;
+  if (!hwnd_ || !GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi)) return "?";
+  const double iv = pacer_.interval();
+  return narrow(mi.szDevice) + "@" + std::to_string(iv > 0 ? (int)std::lround(1.0 / iv) : 0);
+}
+
+// (1.5, a report from a 165 Hz notebook with an RTX 4060, 1.4.2) The display's clock is not to be
+// trusted on this screen: a film timed by it ran ahead of its sound (9 s of film in 4 s, the engine
+// warning of desynchronisation, the sound running dry). Every film on this screen is timed by the
+// sound from now on (what the report's own test showed right), smoothing is not offered there (it
+// needs the display's clock), and cue.log says so with what the engine measured. Until Cue closes:
+// the next run watches again (a driver or a setting may have changed meanwhile).
+void App::display_clock_untrusted(const std::string& why) {
+  const std::string key = display_key();
+  if (!untrusted_clocks_.insert(key).second) return;
+  clock_watch_.reset();
+  char b[320];
+  std::snprintf(b, sizeof b, "display clock: %s on %s; the engine read %.2f Hz (measured %.2f): films timed by the sound on this screen",
+                why.c_str(), key.c_str(), mpv_ok_ ? mpv_.get_double("display-fps", 0) : 0.0,
+                mpv_ok_ ? mpv_.get_double("estimated-display-fps", 0) : 0.0);
+  log(b);
+  apply_smooth();  // (smoothing off here, and the film's timing sent again: the sound's)
+  // the picture back to where the sound is (it ran ahead): one exact jump under the jumps' fade,
+  // instead of a picture held still until the sound catches up
+  if (mpv_ok_ && loaded_ && !play_.in.paused) {
+    const double apos = mpv_.get_double("audio-pts", -1), vpos = play_.in.time;
+    if (apos >= 0 && std::fabs(vpos - apos) > 0.3) {
+      log("display clock: the picture was " + std::to_string((int)std::lround((vpos - apos) * 1000)) + " ms from the sound; back with it");
+      hold_seek(apos);
+      seek_soft({"seek", std::to_string(apos), "absolute+exact"});
+    }
+  }
 }
 
 // The song held at its preload hook: configured and let go once its cover is read, or after a
@@ -3643,11 +4272,12 @@ void App::configure_audio_mode() {
     mpv_.api().free_node_contents(&node);
   }
   const RecentItem* recent = store_.find(path_);
-  int64_t id = audio_visual_track(tracks, recent ? recent->aid : -1,
-                                  recent && !recent->aid_lang.empty() ? recent->aid_lang : store_.alang);
+  // (1.5, QA: the file's own audio choice only; 1.4.2's "alang" for every file is not read any more)
+  int64_t id = audio_visual_track(tracks, recent ? recent->aid : -1, recent ? recent->aid_lang : std::string());
   audio_only_ = id > 0;
   play_.in.audio_only = audio_only_;
   if (!audio_only_) music_rest_ = false;  // (a film's options are its own)
+  picture_for_file();  // (1.5) this film's picture, or none for a song, before its first frame
   // (1.4.1) a song has no timeline pictures and its light comes from its cover: the preview helper
   // kept from a film (or from the home's pictures) has nothing to do while music plays, and it
   // stayed for the whole of it with its own engine in memory (92 to 111 MB under Wine, 22/11).
@@ -3668,6 +4298,8 @@ void App::configure_audio_mode() {
   play_.in.music_mono = store_.music_mono;
   play_.in.cover_tilt = store_.cover_tilt;
   play_.in.chapters_on = store_.chapters;
+  play_.in.even_volume = store_.even_volume; play_.in.even_where = store_.even_where;
+  online_film_opened();
   play_.in.settings_examples = store_.settings_examples;
   play_.in.mini_sub_size = store_.mini_sub_size;
   // (a song keeps the interface's scene until its own is decided below: apply_smooth redraws
@@ -3722,8 +4354,30 @@ void App::configure_audio_mode() {
         for (const auto& t : audios) if (t.id == wanted) mix.push_back(t.id);
         i = e + 1;
       }
-    } else if ((!recent || recent->aid < 0) && looks_like_multitrack_recording(audios)) {
-      for (const auto& t : audios) mix.push_back(t.id);
+    } else if ((!recent || recent->aid < 0) && looks_like_multitrack_recording(audios, narrow(std::filesystem::path(widen(path_)).filename().wstring()))) {
+      // (1.5, Biel 6/12; track_mix.h) the recording's own tracks, the first first. Its first track
+      // may already hold the others (OBS: track 1 with everything): then it plays alone
+      std::vector<int64_t> parts;
+      for (const auto& t : audios) if (!t.external) parts.push_back(t.id);
+      std::sort(parts.begin(), parts.end());
+      track_mix::Verdict known;
+      mix_wait_.path.clear();
+      if (track_mix_finder_.known(path_, known) && known.known && known.held.size() == parts.size()) {
+        for (int k : known.plays()) mix.push_back(parts[(size_t)k]);
+        log("multitrack: " + std::to_string(parts.size()) + " tracks, " +
+            (mix.size() == 1 ? std::string("the first holds the others: it plays alone") : std::to_string(mix.size()) + " play together") + " (known)");
+      } else if (path_.size() >= 3 && path_[1] == ':' && !network_path(path_) && parts.size() <= 8) {
+        // compared by the sound helper while the first plays alone (the most common: a recorder's
+        // first track with everything); an answer that needs the others brings them in (mix_answer)
+        mix.push_back(parts[0]);
+        mix_wait_ = {mix_wait_.gen + 1, path_, parts, now()};
+        track_mix_finder_.request(path_, parts, mpv_.get_double("duration", 0), mix_wait_.gen);
+        log("multitrack: " + std::to_string(parts.size()) + " tracks; the first plays alone while they are compared");
+      } else {
+        for (const auto& t : audios) mix.push_back(t.id);
+        log("multitrack: " + std::to_string(parts.size()) + " tracks play together (not compared: not on this PC's disks)");
+      }
+      if (mix.size() == 1 && !mpv_.set("file-local-options/aid", std::to_string(mix[0]))) log("multitrack: the engine refused track " + std::to_string(mix[0]));
     }
     std::sort(mix.begin(), mix.end());
     mix.erase(std::unique(mix.begin(), mix.end()), mix.end());
@@ -3731,6 +4385,14 @@ void App::configure_audio_mode() {
       amix_ = play_.in.amix = true;
       play_.in.amix_ids = mix;
     }
+    // (1.5) "volume equilibrado": set before the sound starts, so the film begins with it (no fade
+    // needed); file-local, so a song that follows never inherits it
+    // (1/12) not for a clip: its length is known here (the file is open), or, when it is not yet,
+    // the filter comes in with it (O_DUR, under its fade)
+    const double len = mpv_.get_double("duration", 0);
+    const bool want = store_.even_volume && even_applies(even_where_of(store_.even_where), false, len);
+    even_af_ = want && mpv_.set("file-local-options/af", even_volume_af());
+    if (want && !even_af_) log("even volume: the engine refused its filter");
     apply_smooth();
     frame_plain();  // a film: never a song's framing
     end_music_gap();
@@ -3752,10 +4414,22 @@ void App::configure_audio_mode() {
   // (the cover alone has no light show: no meter either, nothing read 30 times a second)
   // (a song opened in the mini player's card has the person's look too: the card masks the
   // spectrum's wings, and back in the full player they are there at once, nothing reopened)
-  light_meter_ = (cover_fallback_ || store_.music_look != 2) &&
-                 mpv_.set("file-local-options/af",
-                          "@cuelvl:lavfi=[astats=metadata=1:reset=1:measure_perchannel=Zero_crossings_rate:measure_overall=RMS_level]");
+  // (1.5, 7/12) and "volume equilibrado" after it, when the person chose it for music (song_af); a
+  // refused chain leaves the meter alone, as a song always had it
+  {
+    const bool meter = cover_fallback_ || store_.music_look != 2;
+    const bool even = store_.even_volume && even_applies(even_where_of(store_.even_where), true, 0);
+    const std::string af = song_af(meter, even);
+    bool ok = !af.empty() && mpv_.set("file-local-options/af", af);
+    even_af_ = even && ok;
+    if (even && !ok) {
+      log("even volume: the engine refused its filter (a song)");
+      ok = meter && mpv_.set("file-local-options/af", song_af(meter, false));
+    }
+    light_meter_ = meter && ok;
+  }
   light_latency_ = std::clamp(mpv_.get_double("audio-buffer", 0.2), 0.0, 1.0) + 0.04;
+  if (even_af_) light_latency_ += kEvenLookaheadSong;  // (the meter hears the song before the even volume's look-ahead)
   light_cover_job_ = cover_job_ ? cover_job_ : request_cover(path_);  // read since the song was opened
   if (!room_kept_) bg_ready_t_ = -1;  // (song to song: the room keeps its light; its colours cross over)
   if (!waveform_fallback_) {
@@ -3802,7 +4476,7 @@ void App::configure_audio_mode() {
           i = e + 1;
         }
         if (recent->aid_lang.empty()) for (auto& t : audios) mix.push_back(t.id);
-      } else if ((!recent || recent->aid < 0) && looks_like_multitrack_recording(audios)) {
+      } else if ((!recent || recent->aid < 0) && looks_like_multitrack_recording(audios, narrow(std::filesystem::path(widen(path_)).filename().wstring()))) {
         for (auto& t : audios) mix.push_back(t.id);
       }
       std::sort(mix.begin(), mix.end());
@@ -3881,11 +4555,25 @@ void App::on_client_message(const mpv_event_client_message* m) {
 
 // Read the engine's already-probed metadata only when requested; no new decoder,
 // file scan, stat on a network path, background timer or ffprobe process.
+// (1.5, 7/12) the 15 answers asked without waiting (file_info_ask.h), at the film's first frame
+void App::ask_file_info() {
+  if (!mpv_ok_ || !loaded_) return;
+  info_round_.begin(kReplyFileInfo, audio_only_, path_);
+  for (int f = 0; f < file_info_ask::kCount; ++f) {
+    if (!file_info_ask::asked(f, audio_only_)) continue;
+    const mpv_format fmt = file_info_ask::numeric(f) ? MPV_FORMAT_DOUBLE : MPV_FORMAT_STRING;
+    if (mpv_.api().get_property_async(mpv_.handle(), info_round_.id(f), file_info_ask::key(f), fmt) < 0) { info_round_.forget(); return; }
+  }
+}
+
 void App::refresh_file_info() {
   MediaDetails info;
   info.name = file_name(path_);
   info.audio_only = audio_only_;
-  if (mpv_ok_ && loaded_) {
+  // the answers already in, for this file as it is now: the page opens without asking the engine
+  if (mpv_ok_ && loaded_ && info_round_.complete() && info_round_.path() == path_ && info_round_.audio_only() == audio_only_) {
+    info = info_round_.details(info.name, play_.in.dur);
+  } else if (mpv_ok_ && loaded_) {
     info.bytes = mpv_.get_double("file-size", -1);
     info.duration = mpv_.get_double("duration", play_.in.dur);
     info.container = mpv_.get_string("file-format");
@@ -3896,18 +4584,23 @@ void App::refresh_file_info() {
       if (info.height <= 0) info.height = (int)mpv_.get_double("video-params/h", 0);
       info.fps = mpv_.get_double("current-tracks/video/demux-fps", 0);
       info.video_codec = mpv_.get_string("current-tracks/video/codec");
+      info.gamma = mpv_.get_string("video-params/gamma");
     }
     info.audio_codec = mpv_.get_string("current-tracks/audio/codec");
     info.audio_layout = mpv_.get_string("audio-params/hr-channels");
     info.channels = (int)mpv_.get_double("audio-params/channel-count", 0);
     info.sample_rate = mpv_.get_double("audio-params/samplerate", 0);
   }
+  // (1.5, 8/12) a video with no sound at all says so ("sem som"), not "sem faixa selecionada"
+  if (mpv_ok_ && loaded_) info.audio_tracks = (int)play_.in.all_audio.size();
   play_.in.file_info = media_info_fields(info);
+  play_.in.file_card = media_info_card(info);  // (1.5, 8/12: the page as a card)
   ++play_.in.file_info_revision;
   play_.changed(now());
 }
 
 void App::on_file_loaded() {
+  skip_hold_until_ = -1;  // (the file after a skipped one is here: the engine's idle means what it says again)
   seek_goal_ = -1; seek_goal_tries_ = 0; seek_offset_ = 0;  // (the offset was the last file's: file-local in the engine too)
   // a transport stream (no index; often named .mp4, as the Biel's file of 15/11): the engine's
   // demuxer finds a time by reading and tends to land after it. Asked 3 s earlier from the start,
@@ -3925,8 +4618,12 @@ void App::on_file_loaded() {
   if (close_gain_pending_ && !home_closing_) { close_gain_pending_ = false; if (!seek_fade_.stage) set_switch_gain(1); }
   loaded_ = true;
   open_failures_ = 0;
+  folder_advance_ = false;
   loaded_at_ = now();
   trace("file loaded (+" + std::to_string((int)std::lround((loaded_at_ - open_started_) * 1000)) + "ms)");
+  apply_framedrop();  // (1.5, 7/12: the decoder already said is the last file's until it says again)
+  info_round_.forget();  // (the last file's answers)
+  if (audio_only_) ask_file_info();
   double dur = play_.in.dur;
   store_.touch(path_, dur, (int64_t)std::time(nullptr));
   if (audio_only_) {
@@ -3946,11 +4643,16 @@ void App::on_file_loaded() {
   // a new song while music plays: it comes in through the pixels (see PLAYBACK_RESTART)
   music_intro_ = !reopened && audio_only_ && waveform_active_ && mode_ == Mode::Play && !reduce_motion() && !audio_switch_.stage && !flip_.stage;
   if (music_intro_) set_snap(kSwitchDim, snap_px(1.0, ch_), 1.0);  // held in big pixels until it plays
-  play_.set_base_scale(s_); play_.resize(cw_, ch_, play_scale(store_.ui_scale));
+  play_.in.whole_px = whole_size(store_.ui_scale); play_.set_base_scale(s_); play_.resize(cw_, ch_, play_scale(store_.ui_scale));
   // a song that follows a song keeps the controls (and an open list) where they are: only the
   // picture changes, through the pixels; anything else starts the interface afresh
-  const bool song_follows = !reopened && audio_only_ && last_was_music_ && mode_ == Mode::Play;
-  last_was_music_ = audio_only_;
+  // (1.5, 13/12: N pressed fast, ten times, closed music's list) a song left in its opening for the
+  // next one is never looked at by the engine (configure_audio_mode is skipped for it): audio_only_
+  // stays false and it counted as a film, so the next song started the interface afresh. Its name
+  // said music (play_.in.audio_only, the engine's own answer once it has one)
+  const bool is_song = audio_only_ || play_.in.audio_only;
+  const bool song_follows = !reopened && is_song && last_was_music_ && mode_ == Mode::Play;
+  last_was_music_ = is_song;
   if (!reopened && !song_follows) { play_.reset(now()); sub_dim_ = 1; }
   // black over the picture until its first frame is ready, then the pixel iris opens it
   first_frame_ = false;
@@ -3995,7 +4697,7 @@ void App::on_file_loaded() {
   if (resume_toast_ > 0) play_.resume_notice(resume_toast_, now());
   resume_toast_ = -1;
   if (!tracks_applied_ && (!play_.in.subs.empty() || !play_.in.audios.empty())) apply_media_tracks();
-  for (auto& s : pending_subs_) mpv_.cmd({"sub-add", s, "select"});
+  for (auto& s : pending_subs_) { hand_sub_files_.push_back(normalize_path(s)); mpv_.cmd({"sub-add", s, "select"}); }
   pending_subs_.clear();
   apply_style();
   save_state();
@@ -4076,6 +4778,8 @@ void App::try_start_iris() {
 }
 
 void App::on_end_file(const mpv_event_end_file* e) {
+  skip_hold_until_ = -1;  // (this file is over: its own idle counts again, unless a skip below asks for the next)
+  if (loaded_) say_seeks(); else seek_clock_.clear();  // (1.5: this file's jumps, app_measure.cpp)
   if (e && e->reason == MPV_END_FILE_REASON_ERROR) end_music_gap();
   if (e && e->reason == MPV_END_FILE_REASON_ERROR && audio_only_ && waveform_active_ && cover_art_ && !cover_fallback_) {
     // the cover look could not start: the same file again, with the spectrum alone
@@ -4096,19 +4800,47 @@ void App::on_end_file(const mpv_event_end_file* e) {
     mpv_.cmd({"loadfile", path_, "replace"});
     return;
   }
+  // (1.5, 6/12) auto-play's next episode from the folder would not open (gone, broken): as the
+  // queue does, said and skipped to the one after it, never an empty screen or the home
+  if (!loaded_ && e && e->reason == MPV_END_FILE_REASON_ERROR && mode_ == Mode::Play && !queue_.active() && folder_advance_ &&
+      open_failures_ < 3) {
+    folder_advance_ = false;
+    ++open_failures_;
+    log("auto-play: the next episode could not be opened (engine error " + std::to_string(e->error) + "); skipping it");
+    std::string after;
+    for (size_t i = 0; i + 1 < folder_series_.size(); ++i)
+      if (MediaQueue::same_path(folder_series_[i], path_)) after = folder_series_[i + 1];
+    if (!after.empty() && store_.auto_next) {
+      play_.toast(i18n::format(str::queue_skipped, {{"name", file_stem(path_)}}), nullptr, now());
+      open(after);
+      skip_hold_until_ = now() + 30;
+      folder_advance_ = true;
+      return;
+    }
+  }
   if (!loaded_ && e && e->reason == MPV_END_FILE_REASON_ERROR && mode_ == Mode::Play && queue_.active() && open_failures_ < 3) {
     // a queued file that would not open: say so and play on, never sit on an empty screen
     ++open_failures_;
     play_.toast(i18n::format(str::queue_skipped, {{"name", file_stem(path_)}}), nullptr, now());
     log("queue: a file could not be opened; skipping");
-    if (const auto* next = queue_following()) { queue_play(next->id); return; }
+    // (1.5, 13/12) the list stays the person's: the next one is chosen in it, and the file that
+    // will not open leaves it (as a missing one does), so a round of shuffle or "repetir lista"
+    // never comes back to it
+    const uint32_t failed = queue_.current();
+    if (const auto* next = queue_following()) {
+      const uint32_t to = next->id;
+      if (failed && failed != to && queue_.items().size() > 2) { queue_.remove(failed); queue_refresh(); }
+      queue_play(to);
+      skip_hold_until_ = now() + 30;
+      return;
+    }
   }
   if (!loaded_) {
     reveal_pending_ = false;
     if (mode_ == Mode::Home) { home_.cancel_leave(now()); refresh_recents(); }
     if (e && e->reason == MPV_END_FILE_REASON_ERROR) {
-      home_.show_notice(tr(str::notice_open_failed), now());
-      log(store_.show_recents ? "could not open: " + path_ : std::string("could not open a file"));  // (no names kept: "mostrar na tela inicial" off)
+      home_.show_notice(tr(open_failure_words(e->error)), now());
+      log((store_.show_recents ? "could not open: " + path_ : std::string("could not open a file")) + " (engine error " + std::to_string(e->error) + ")");  // (no names kept: "mostrar na tela inicial" off)
       ensure_anim();
     }
     return;
@@ -4120,6 +4852,42 @@ void App::on_end_file(const mpv_event_end_file* e) {
   loaded_ = false;
   // the engine may destroy its video window next: let go of it first
   if (e && (e->reason == MPV_END_FILE_REASON_EOF || e->reason == MPV_END_FILE_REASON_ERROR)) release_video_window();
+}
+
+// (1.5) a file on the network: a \\server\\share path, or a drive letter Windows maps to one.
+// Windows tells a drive's kind without asking the drive (the network is not reached)
+bool App::network_path(const std::string& path) {
+  const std::wstring w = widen(path);
+  if (w.size() >= 2 && (w[0] == L'\\' || w[0] == L'/') && (w[1] == L'\\' || w[1] == L'/')) return true;
+  if (w.size() < 3 || w[1] != L':' || (w[2] != L'\\' && w[2] != L'/')) return false;
+  const wchar_t root[4] = {w[0], L':', L'\\', 0};
+  return GetDriveTypeW(root) == DRIVE_REMOTE;
+}
+
+// (1.5) the words for a file that did not open: why, when it can be told at once (open_failure.h).
+// The drive's kind comes from Windows without the disk; the file is looked for only on a local
+// drive, which the engine has just read (awake); never on the network
+str::Id App::open_failure_words(int engine_error) const {
+  using namespace open_failure;
+  Drive drive = Drive::Other;
+  const std::wstring w = widen(path_);
+  if (path_.find("://") == std::string::npos && w.size() >= 3 && w[1] == L':' && (w[2] == L'\\' || w[2] == L'/')) {
+    const wchar_t root[4] = {w[0], L':', L'\\', 0};
+    switch (GetDriveTypeW(root)) {
+      case DRIVE_FIXED: case DRIVE_REMOVABLE: drive = Drive::Local; break;
+      case DRIVE_REMOTE: drive = Drive::Network; break;
+      case DRIVE_NO_ROOT_DIR: drive = Drive::Missing; break;
+      default: break;
+    }
+  } else if (w.size() >= 2 && (w[0] == L'\\' || w[0] == L'/') && (w[1] == L'\\' || w[1] == L'/')) drive = Drive::Network;
+  const int there = look_for_file(engine_error, drive) ? (GetFileAttributesW(w.c_str()) != INVALID_FILE_ATTRIBUTES ? 1 : 0) : -1;
+  switch (why(engine_error, drive, there)) {
+    case Why::Gone: return str::notice_open_gone;
+    case Why::DriveAway: return str::notice_open_drive;
+    case Why::Unreadable: return str::notice_open_unreadable;
+    case Why::Unknown: break;
+  }
+  return str::notice_open_failed;
 }
 
 void App::save_position(bool finished) {
@@ -4184,6 +4952,7 @@ void App::show_news(bool asked) {
   store_.news_seen = CUE_NEWS_VERSION;
   save_state();
   news_.version = CUE_NEWS_VERSION;
+  news_host_.set_corner(overlay_corner());
   news_host_.show(&news_, hwnd_, s_, news_host_.now());
   log("news");
 }
@@ -4219,6 +4988,7 @@ void App::open(std::string path, std::vector<std::string> subs) {
   // Own the argument before clearing next_ep_ (manual, phone and EOF callers
   // can all pass that member). Empty input must not tear down current playback.
   if (path.empty()) { log("ignored empty open request"); return; }
+  folder_advance_ = false;  // (auto-play sets it again after its own open)
   // another file while a film plays (the next episode, the queue, the phone): the frame it was
   // left at, for the home's list (the engine answers before it lets this film go)
   if (mode_ == Mode::Play && loaded_ && !home_closing_) film_left();
@@ -4240,7 +5010,10 @@ void App::open(std::string path, std::vector<std::string> subs) {
   }
   cancel_close_to_home();  // a file arriving while the picture closed (the phone, a drop): it plays
   if(folder_scan_&&folder_scan_->replace)folder_scan_->cancelled=true;
-  if (!queue_.select_path(path)) queue_.clear();
+  if (!queue_.select_path(path)) {
+    if (queue_.active()) log("open: a file outside the list; the list is let go");  // (1.5, 13/12: to tell why a list went)
+    queue_.clear();
+  }
   next_advance_.clear();
   next_thumb_job_.reset(); next_thumb_requested_ = false; play_.set_next_details("");
   media_idle_ = false;
@@ -4277,7 +5050,7 @@ void App::open(std::string path, std::vector<std::string> subs) {
   }
   if (preload_waiting_) preload_step(true);  // (the song held for its cover is being replaced)
   if (loaded_) save_position();
-  next_cancelled_ = false; next_count_ = -1; next_auto_ = false; next_ep_.clear(); play_.in.has_next = false; KillTimer(hwnd_, T_NEXT);
+  next_cancelled_ = false; next_count_ = -1; next_auto_ = false; next_ep_.clear(); play_.in.has_next = false; folder_queue_show(); KillTimer(hwnd_, T_NEXT);
   sound_state_ = 0; sound_due_ = -1; sound_tries_ = 0; sound_parts_.clear(); play_.in.skip_parts.clear();
   end_dip();
   media_still_job_.reset(); media_still_due_ = -1; ++media_still_request_;
@@ -4302,6 +5075,7 @@ void App::open(std::string path, std::vector<std::string> subs) {
   cover_job_ = play_.in.audio_only ? request_cover(path) : nullptr;
   if (!song_to_song) play_.in.has_cover = play_.in.cover_scene = play_.in.cover_art = false;
   play_.in.file_info.clear();
+  play_.in.file_card = FileCard{};  // (the next file's card, not this one's)
   ++play_.in.file_info_revision;
   vid_w_ = vid_h_ = vid_rot_ = 0;
   play_.in.preview_aspect = 0;
@@ -4313,11 +5087,13 @@ void App::open(std::string path, std::vector<std::string> subs) {
   film_idle_ = false;  // file-local: the next file starts without it
   engine_warns_ = 0;
   sync_decided_ = false; sync_sent_.clear(); smooth_on_ = false; clock_fixed_ = false;
+  clock_watch_.reset(); desync_warns_ = 0;  // (1.5: the display's clock, watched again for this file)
   KillTimer(hwnd_,T_GEOM);
   path_ = path;
   warm_drops0_ = -1;  // a file opening: the warm-up waits while it plays (app_warm.cpp)
   warm_hold(true);
   open_started_ = now();
+  if (first_open_at_ < 0) first_open_at_ = open_started_;
   open_timed_ = false;
   song_audio_seen_ = song_cover_seen_ = false;
   // a song: its opening and first moments are watched for a hitch (see watch_song_open)
@@ -4326,6 +5102,7 @@ void App::open(std::string path, std::vector<std::string> subs) {
   song_slowest_ = 0;
   trace("open requested");
   pending_subs_ = std::move(subs);
+  kept_subs_for(path);  // (1.5, 8/12: the subtitles Cue downloaded for it, kept in Cue's folder)
   const bool sounding = was_sounding;
   clear_audio_mix();
   load_soft(path, sounding);
@@ -4345,6 +5122,7 @@ void App::load_soft(const std::string& path, bool sounding) {
   if (sounding) {
     // from where the sound is (29/11: the card's turn had it silent already, and the fade began at
     // full: the old song back for 8 ms, a pop at every turn). Silent: the load at once
+    flush_in_place();
     seek_fade_.out_from(now(), switch_gain_);
     seek_fade_.cmd = {"loadfile", path, "replace"};
     step_seek_fade(now());
@@ -4365,6 +5143,60 @@ void App::load_soft(const std::string& path, bool sounding) {
 // (No lookups made by the caller's thread at all. No thread could start: no answer, true.)
 static std::atomic<int> g_attribute_askers{0};
 bool App::attribute_askers_busy() { return g_attribute_askers.load() >= 4; }
+
+// (1.5, 8/12) a file's size, asked on a worker as ask_attributes asks: the answer within `wait_ms`,
+// or none (a disk slower than that, or four askers already waiting on dead disks)
+static std::optional<uint64_t> size_within(const std::wstring& path, DWORD wait_ms) {
+  struct Job {
+    std::wstring path;
+    uint64_t size = 0;
+    bool ok = false;
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ~Job() { if (ready) CloseHandle(ready); }
+  };
+  if (g_attribute_askers.load() >= 4) return std::nullopt;
+  auto job = std::make_shared<Job>();
+  job->path = path;
+  if (!job->ready) return std::nullopt;
+  try {
+    ++g_attribute_askers;
+    start_detached([job] {
+      WIN32_FILE_ATTRIBUTE_DATA d{};
+      if (GetFileAttributesExW(job->path.c_str(), GetFileExInfoStandard, &d) && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        job->size = ((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow;
+        job->ok = true;
+      }
+      --g_attribute_askers;
+      SetEvent(job->ready);
+    });
+  } catch (...) {
+    --g_attribute_askers;
+    return std::nullopt;
+  }
+  if (WaitForSingleObject(job->ready, wait_ms) != WAIT_OBJECT_0) return std::nullopt;
+  return job->ok ? std::optional<uint64_t>(job->size) : std::nullopt;
+}
+
+// (1.5, 8/12, Biel) The subtitles Cue downloaded for this film are kept in Cue's own folder
+// (sub_store.h), never beside it. The engine is told the film's folder there as one more place to
+// look, as it looks beside the film: the subtitle comes in as one beside the film would. Nothing
+// is read of the film unless its name has a folder there (a quick look in Cue's own folder); then
+// its size, on a worker, within 150 ms (a disk asleep: not this time, said in the log)
+void App::kept_subs_for(const std::string& path) {
+  if (!mpv_ok_) return;
+  mpv_.cmd({"change-list", "sub-file-paths", "set", kSubFilePaths});  // (the last film's folder gone)
+  const std::filesystem::path name_dir = data_dir_ / widen(substore::kFolder) / widen(substore::name_key(path));
+  const DWORD a = GetFileAttributesW(name_dir.c_str());
+  if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) return;
+  const auto size = size_within(widen(path), 150);
+  if (!size) { log("subtitles kept by Cue: the film's size did not come in 150 ms, not looked for this time"); return; }
+  const std::filesystem::path dir = name_dir / widen(substore::size_key(*size));
+  const DWORD b = GetFileAttributesW(dir.c_str());
+  if (b == INVALID_FILE_ATTRIBUTES || !(b & FILE_ATTRIBUTE_DIRECTORY) || (b & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+  // (appended as one path: a folder's name is never split at a ";")
+  mpv_.cmd({"change-list", "sub-file-paths", "append", narrow(dir.wstring())});
+  trace("subtitles kept by Cue for this film: its folder looked in");
+}
 bool App::ask_attributes(const std::vector<std::wstring>& paths, std::vector<DWORD>& attrs,
                          std::function<void(const std::vector<DWORD>&)> late, DWORD wait_ms) {
   struct Job {
@@ -4446,11 +5278,23 @@ void App::handle_files(const std::vector<std::string>& files, bool shell) {
 
 // ...once it is known which of them are folders (dirs[i])
 void App::open_kinds(const std::vector<std::string>& files, const std::vector<char>& dirs, bool shell) {
-  std::vector<std::string> media, subs, folders;
+  std::vector<std::string> media, subs, folders, refused;
   for (size_t i = 0; i < files.size(); ++i) {
     const std::string& f = files[i];
     if (i < dirs.size() && dirs[i]) folders.push_back(f);
-    else (is_subtitle_path(f) ? subs : media).push_back(f);
+    else if (is_subtitle_path(f)) subs.push_back(f);
+    else (surely_not_media_path(f) ? refused : media).push_back(f);
+  }
+  // (1.5, 13/12) a document, a program, a picture: said and left out, never listed (an .md went into
+  // the list without a word, and playing it skipped to the folder's songs; Biel's PC). Nothing of it
+  // is read or run.
+  if (!refused.empty()) {
+    const std::string words = i18n::format(str::toast_not_media, {{"name", file_name(refused[0])}});
+    log("open: left out " + std::to_string(refused.size()) + " file(s) that are not media");
+    if (mode_ == Mode::Play) play_.toast(words, nullptr, now());
+    else home_.show_notice(words, now());
+    ensure_anim();
+    if (media.empty() && subs.empty() && folders.empty()) return;
   }
   // A folder brings its media (read on a worker, in name order, never recursively): into the
   // open list, or as a new list that starts playing. The files dropped with it come first.
@@ -4473,7 +5317,7 @@ void App::open_kinds(const std::vector<std::string>& files, const std::vector<ch
   }
   if (subs.empty()) return;
   if (mode_ == Mode::Play && loaded_) {
-    for (auto& s : subs) mpv_.cmd({"sub-add", s, "select"});  // "CC ✓" comes from the track list
+    add_sub_files(subs);
   } else {
     home_.show_notice(tr(str::notice_open_video_first), now());
     ensure_anim();
@@ -4843,6 +5687,13 @@ void App::refresh_recents(bool check) {
     else if (!hr.thumb) want_home_shot(e.path, e.audio);
     rows.push_back(hr);
   }
+  {
+    // (1.5, 11/12) two files that differ only in their extension: each says its own
+    std::vector<std::string> names, paths;
+    for (size_t i = 0; i < rows.size() && i < live.size(); ++i) { names.push_back(rows[i].name); paths.push_back(live[i].path); }
+    same_names::mark(names, paths);
+    for (size_t i = 0; i < names.size(); ++i) rows[i].name = names[i];
+  }
   home_.eggs_seen = store_.eggs_seen;
   home_.folder_name = store_.home_folder.empty() ? std::string() : home_folder::display_name(store_.home_folder);
   home_.folder_on = folder;
@@ -5192,7 +6043,7 @@ void App::run_actions() {
   bool live_style = false;
   for (auto& a : acts) {
     switch (a.a) {
-      case PA::NextEpisode: if(queue_.active()) {if(auto* i=queue_following())queue_play(i->id);} else if (!next_ep_.empty()) open(next_ep_); break;
+      case PA::NextEpisode: if(queue_.active()) {if(auto* i=queue_next_chosen())queue_play(i->id);} else if (!next_ep_.empty()) open(next_ep_); break;
       case PA::PreviousInQueue: if(queue_.active()) {if(auto* i=shuffle_previous())queue_play(i->id);} break;
       case PA::CancelNext: next_advance_.clear(); next_cancelled_ = true; next_count_ = -1; play_.next_notice("", t); break;
       case PA::TogglePause:
@@ -5214,29 +6065,45 @@ void App::run_actions() {
         // engine is, and in a file without an index (a TS, also named .mp4) the engine can land
         // after the place asked: the next steps then counted from there. See seek_landed)
         seek_goal_ = seek_hold_; seek_goal_tries_ = 0; ++seek_serial_;
+        seek_asked(SeekClock::Arrow);
         seek_soft({"seek", std::to_string(seek_hold_), "absolute+exact"});
         break;
       case PA::SeekAbs:
         seek_goal_ = -1;  // (the timeline: not the arrows' step, see seek_landed)
         light_sample_.invalidate(); music_light_.discard_readings();
         cancel_audio_switch();
+        seek_asked(SeekClock::Drag);
         seek_dispatch_.request(a.v, [this](double t) {
           return mpv_.cmd({"seek", std::to_string(t), "absolute+keyframes"}, kReplySeek) >= 0;
         });
         break;
+      case PA::SeekScrubExact: seek_asked(SeekClock::Drag); scrub_exact(a.v); break;
       case PA::SeekAbsExact:
+        scrub_exact_next_ = -1;  // (the hand let go: its own exact jump, with the fade, says the last word)
         seek_goal_ = -1;  // (the timeline: not the arrows' step, see seek_landed)
         light_sample_.invalidate(); music_light_.discard_readings();
         cancel_audio_switch(); seek_dispatch_.clear_pending(); hold_seek(a.v);
+        seek_asked(SeekClock::Click);
         seek_soft({"seek", std::to_string(a.v), "absolute+exact"}); break;
       case PA::SkipPart: skip_to(a.v); break;  // past the opening (the credits...)
+      case PA::FrameStep:
+        // (1.5) , and . : paused, one frame on or back (the engine's own step; it keeps it paused).
+        // From where the engine is: an arrow's held place lets go
+        if (eof_) break;
+        request_pause(true);
+        if (audio_switch_.stage && audio_switch_.stage < 5) break;  // (a sound being switched: only the pause)
+        seek_hold_ = -1; seek_goal_ = -1;
+        light_sample_.invalidate(); music_light_.discard_readings();
+        mpv_.cmd({a.v > 0 ? "frame-step" : "frame-back-step"});
+        break;
       case PA::Volume: set_volume(a.v); break;
       case PA::ToggleMute: mpv_.cmd({"cycle", "mute"}); break;
       case PA::Fullscreen: toggle_fullscreen(); break;
       case PA::SelectSub:
+        hand_sid_ = a.id;  // (1.5: the person's: kept once the engine says it is on)
         select_subtitle(a.id);
         break;
-      case PA::SelectAudio: select_audio(a.id); play_.announce_audio(t); break;
+      case PA::SelectAudio: hand_aid_ = a.id; select_audio(a.id); play_.announce_audio(t); break;
       case PA::AudioMix: {
         // a.id: the chosen tracks as a mask of their places in the list (0: every track)
         std::vector<int64_t> ids;
@@ -5251,12 +6118,23 @@ void App::run_actions() {
       case PA::AddAudioFile: add_audio_file(); break;
       case PA::AddSubFile: {
         auto f = open_file_dialog(hwnd_, DialogKind::Subtitle);
-        for (auto& s : f) mpv_.cmd({"sub-add", s, "select"});
+        add_sub_files(f);
         break;
       }
-      case PA::QueueAdd: { auto f=open_file_dialog(hwnd_,DialogKind::Video); if(!f.empty())queue_add(f); break; }
+      // (1.5, 13/12, tarde) through the same door as Ctrl+O on the home: a document chosen here went
+      // straight into the list (the not-media check was only in open_kinds; Biel's PC, teste-44)
+      case PA::QueueAdd: { auto f=open_file_dialog(hwnd_,DialogKind::Video); if(!f.empty())handle_files(f); break; }
       case PA::QueueFolder: { auto p=pick_folder_dialog(hwnd_); if(!p.empty())queue_folder(p,false); break; }
-      case PA::QueuePlay: queue_play((uint32_t)a.id); break;
+      case PA::QueuePlay:
+        // (1.5, 6/12) the folder's rows: any episode of the series, the playing one does nothing
+        if (QueueEntry::folder_id((uint32_t)a.id)) {
+          const int i = folder_index_of((uint32_t)a.id);
+          if (!queue_.active() && i >= 0 && !MediaQueue::same_path(folder_series_[(size_t)i], path_)) {
+            const std::string to = folder_series_[(size_t)i];
+            open(to);
+          }
+        } else if ((uint32_t)a.id != QueueEntry::kFolderNow) queue_play((uint32_t)a.id);
+        break;
       case PA::QueueRemove: if(queue_.remove((uint32_t)a.id))queue_refresh(); break;
       case PA::QueueMove: if(queue_.move((uint32_t)a.id,a.v<0?-1:1))queue_refresh(); break;
       case PA::QueueReorder: if(queue_.move_to((uint32_t)a.id,(int)a.v))queue_refresh(); break;
@@ -5275,7 +6153,36 @@ void App::run_actions() {
         save_state();
         play_.changed(t);
         break;
+      case PA::Picture: {
+        // (1.5) a.id: which (0 light, 1 contrast, 2 colour, 3 detail), with kPictureLive while the
+        // hand is still on its slider; a.v: its level (between two steps under the hand, a whole
+        // step when it lets go or a key moves it). The picture glides there (step_picture)
+        const int w = (int)(a.id & 3);
+        const double v = std::clamp(a.v, (double)PictureSteps::lowest(w), (double)PictureSteps::highest(w));
+        picture_.set(w, (int)std::lround(v));
+        picture_live_[w] = (a.id & PlayView::kPictureLive) ? v : NAN;
+        play_.in.picture = picture_;
+        picture_changed();
+        break;
+      }
+      case PA::PictureDefault:
+        store_.picture_default = picture_;
+        play_.in.picture_default = picture_;
+        save_state();
+        play_.changed(t);
+        break;
+      case PA::PictureCompare:
+        picture_compare_ = a.v > 0;
+        play_.in.picture_compare = picture_compare_;
+        picture_changed();
+        break;
       case PA::SubDelay: {
+        // (1.5, 11/12) no subtitle on: nothing to move (Z and X said "sub +0,1 s" over a film
+        // without one); a return to zero still goes through
+        if (play_.in.sid == 0 && std::fabs(play_.in.sub_delay + a.v) > 1e-9) {
+          play_.toast(tr(str::cc_none), nullptr, t);
+          break;
+        }
         double v = play_.in.sub_delay + a.v;
         mpv_.set_double_async("sub-delay", v);
         play_.in.sub_delay = v;
@@ -5289,15 +6196,50 @@ void App::run_actions() {
       case PA::SubSyncUndo: sync_undo(); break;
       case PA::SubSyncCancel: sync_cancel(); break;
       case PA::SubSyncLook: sync_look(); break;
-      case PA::SubVisible:
-        if (a.v > 0 && play_.in.sub_selection.shown(play_.in.sid) == 0 && !play_.in.subs.empty()) select_subtitle(play_.in.subs[0].id);
-        set_subtitle_visibility(a.v > 0);
-        if (!play_.in.subs.empty() && !play_.panel_open()) play_.toast(tr(a.v > 0 ? str::toast_sub_on : str::toast_sub_off), nullptr, t);
+      case PA::SubVisible: {
+        // (1.5, QA; Biel's A, 9/12) the switch, turned by the person (S, the menu's switch, the
+        // phone's), is their choice as a row of the menu is: for this film and the next episodes of
+        // its series, on and off (track_lang::switch_turn). On with nothing on: the person's
+        // language, then English (it took the list's first, any language)
+        const bool on = a.v > 0;
+        const track_lang::SwitchTurn turn =
+            track_lang::switch_turn(on, play_.in.sub_selection.shown(play_.in.sid), play_.in.subs, my_languages());
+        if (turn.select > 0) {
+          hand_sid_ = turn.select;  // (theirs once the engine says it is on: note_hand_sub)
+          select_subtitle(turn.select);
+        } else if (turn.theirs > 0 && loaded_ && tracks_applied_) {
+          for (const Track& tr_ : play_.in.subs) if (tr_.id == turn.theirs) { remember_sub(tr_); break; }
+        }
+        set_subtitle_visibility(on);
+        if (turn.series_none && loaded_ && tracks_applied_) {
+          if (RecentItem* r = store_.find(path_)) r->sub_visible = false;
+          if (store_.series_sub_none(path_, (int64_t)std::time(nullptr))) trace("subtitles off by hand: none for the series");
+          save_state();
+        }
+        if (!play_.in.subs.empty() && !play_.panel_open()) play_.toast(tr(on ? str::toast_sub_on : str::toast_sub_off), nullptr, t);
         break;
+      }
       case PA::Placement: store_.dock = play_.place; save_state(); break;
       case PA::WinMin: ambient_.vanish(); ShowWindow(hwnd_, SW_MINIMIZE); break;  // (the light first: never a trail)
       case PA::WinPin: toggle_pin(); break;
       case PA::SmoothMotion: store_.smooth_motion = a.v > 0.5; save_state(); apply_smooth(); break;
+      case PA::OnlineAuto:
+        store_.online_auto = a.v > 0.5;
+        store_.online_asked = true;
+        save_state();
+        // turned on (the notice's "buscar", the page's switch, the phone): this film too, at once, as
+        // opening it would have done (1.5, 12/12: the page's own look had marked it looked already)
+        online_auto_changed(store_.online_auto);
+        online_view();
+        break;
+      case PA::OnlinePick: if (a.v >= 0) online_pick((size_t)a.v); break;
+      case PA::OnlineSearch: online_search(false); break;
+      case PA::AccountLogin: account_login(); break;
+      case PA::AccountLogout: account_logout(); break;
+      case PA::EvenVolume: store_.even_volume = play_.in.even_volume = a.v > 0.5; save_state(); apply_even_volume(); play_.changed(now()); break;
+      case PA::EvenWhere:  // (1.5, 7/12) where it acts: the file playing takes it at once, under its fade
+        store_.even_where = play_.in.even_where = (int)even_where_of((int)std::lround(a.v));
+        save_state(); apply_even_volume(); play_.changed(now()); break;
       case PA::MiniPlayer: if (a.v > 0.5) enter_mini(); else exit_mini(true); break;
       case PA::WinMax: toggle_maximize(); break;
       case PA::WinClose: PostMessageW(hwnd_, WM_CLOSE, 0, 0); break;
@@ -5330,8 +6272,16 @@ void App::run_actions() {
         break;
       }
       case PA::OpenLinkedIn:
-      case PA::OpenGitHub: {
-        const wchar_t* url = a.a == PA::OpenLinkedIn ? L"https://www.linkedin.com/in/gabrielbenzoni" : L"https://github.com/tinypeep";
+      case PA::OpenGitHub:
+      case PA::OpenOpenSubtitles:
+      case PA::OpenSignUp:
+      case PA::OpenDonate: {
+        // ("criar uma conta": the site's home, where its "Register" is; no sign-up address was found
+        // that their own pages give)
+        const wchar_t* url = a.a == PA::OpenLinkedIn ? L"https://www.linkedin.com/in/gabrielbenzoni"
+                             : a.a == PA::OpenGitHub ? L"https://github.com/tinypeep"
+                             : a.a == PA::OpenDonate ? L"https://buymeacoffee.com/tinypeep"
+                                                     : L"https://opensubtitles.com";  // (as their terms write it)
         if ((INT_PTR)ShellExecuteW(hwnd_, L"open", url, nullptr, nullptr, SW_SHOWNORMAL) <= 32)
           play_.toast(tr(str::toast_link_failed), nullptr, t);
         break;
@@ -5387,6 +6337,16 @@ void App::run_actions() {
       case PA::MusicMono: set_music_mono(a.v > 0.5); break;
       case PA::SettingsExamples: store_.settings_examples = play_.in.settings_examples = a.v > 0.5; save_state(); break;
       case PA::MiniSubSize: store_.mini_sub_size = play_.in.mini_sub_size = std::clamp((int)std::lround(a.v), 0, 2); save_state(); ensure_anim(); break;
+      case PA::AutoNext:
+        store_.auto_next = play_.in.auto_next = a.v > 0.5;
+        save_state();
+        // (GitHub #25) this film too: its next episode waits (the notice keeps it, a click plays it)
+        if (!audio_only_ && !next_ep_.empty()) {
+          next_auto_ = store_.auto_next;
+          if (!next_auto_) { next_advance_.clear(); KillTimer(hwnd_, T_NEXT); }
+          next_count_ = -2;  // (the notice says it again, with or without its count)
+        }
+        break;
       case PA::ChaptersOn: store_.chapters = play_.in.chapters_on = a.v > 0.5; save_state(); apply_chapters(); break;
       case PA::HomeCovers: set_home_covers(a.v > 0.5); play_.in.home_covers = store_.home_covers; ensure_anim(); break;
       case PA::CoverTilt: store_.cover_tilt = play_.in.cover_tilt = a.v > 0.5; if (!play_.in.cover_tilt) play_.pointer_left(); save_state(); play_.changed(now()); ensure_anim(); break;
@@ -5503,6 +6463,14 @@ void App::update_blur_cloud() {
     options += f;
   } else if (snap_.was_on) {
     options += ",cue_on=0,cue_ir=-1";
+  }
+  // (1.5) the film's detail ("imagem", nitidez): its pass on the film's luma, on its glide with the
+  // other three (left out at 0, the shader's own value: the pass is skipped)
+  const double sharp = audio_only_ ? 0.0 : picture_engine(picture_glide_.shown()).sharp;
+  if (sharp > 0.0005) {
+    char f[32];
+    std::snprintf(f, sizeof f, ",sharp=%.4f", sharp);
+    options += f;
   }
   // the music passes: while a song opens after a song, they stay as last sent (music_gap_)
   std::string mus;
@@ -5706,7 +6674,20 @@ void App::update_blur_cloud() {
   cloud_pending_ = false;
   if (options == cloud_options_) return;
   if (cloud_inflight_) { cloud_pending_ = true; return; }
-  if ((cloud.alpha > 0 || fx || cov || lit || bg || edge || mono) && !cloud_cadence_.ready(tn, .0015)) { cloud_pending_ = true; return; }
+  // (1.5, 13/12: Biel, "a parte de músicas tá meio travadinho na minha tela 4K") every change of
+  // these numbers makes the engine (mpv's gl_video_update_options, through reinit_from_options) let
+  // go of every picture it keeps on the graphics card and make them again, the interface's layers
+  // included: unseen in Full HD, heavy at 4K, and music's light changes them 60 times a second. On a
+  // big window its steady changes (the light, the cover's tilt, the room's glow) go 30 times a
+  // second, 20 on a whole 4K screen; a transition (the iris, the pixels, the subtitle edit) keeps
+  // the full rate. (The engine's own fix, the numbers set without the rebuild, is in
+  // third_party/libmpv/build-recipes/mpv-shader-params.patch.)
+  {
+    const double area = (double)std::max(0, cw_) * std::max(0, ch_);
+    const int slower = fx ? 1 : area >= 7.0e6 ? 3 : area >= 3.0e6 ? 2 : 1;
+    cloud_cadence_.period = play_interval_ * slower;
+  }
+  if ((cloud.alpha > 0 || fx || cov || lit || bg || edge || mono || sharp > 0.0005) && !cloud_cadence_.ready(tn, .0015)) { cloud_pending_ = true; return; }
   if (!music_gap_) {
     cov_sent_ = cov;
     lit_sent_ = lit;
@@ -5928,7 +6909,11 @@ void App::frame() {
   if (music_gap_ && t - music_gap_t_ > 4) end_music_gap();  // (a load that never reports: the passes follow again)
   if (mode_ == Mode::Home && home_enter_pending_ && !geom_.on && !hide_video_pending_ && !grow_cover_.on()) {
     home_enter_pending_ = false;
-    home_.set_size(cw_, ch_, s_);
+    // (1.5, 10/12) the whole layout for the size the home arrives at, not only the home's: back
+    // from full screen by the arrow, the window shrank while the home was pending (relayout waits
+    // then), and Settings over the home kept the full screen's scale, its rows bigger than in the
+    // same window opened any other way, until the window changed size again
+    relayout();
     home_.enter(t);
     // (the list was written while the home was still leaving: its pictures are asked now)
     home_shown_at_ = t; home_shot_held_from_ = 0;
@@ -6024,7 +7009,11 @@ void App::frame() {
     // upload_overlays updates the shader once below, after the UI animation has advanced.
     if (play_.dragging() && !play_.win_dragging()) {
       POINT p = cursor_client();
-      if (p.x != last_cursor_.x || p.y != last_cursor_.y) { last_cursor_ = p; play_.mouse_move(p.x, p.y, t); }
+      if (p.x != last_cursor_.x || p.y != last_cursor_.y) {
+        last_cursor_ = p;
+        let_go_if_released();
+        play_.mouse_move(p.x, p.y, t);
+      }
     }
     {
       // the style panel's sample, in the subtitle's real font: drawn only when what it shows
@@ -6035,6 +7024,7 @@ void App::frame() {
     moving |= play_.tick(t, dt);
     release_open_subs(t);
     run_actions();
+    moving |= step_picture(dt);  // (1.5) the film's picture on its way (the detail goes in upload_overlays)
     upload_overlays();
     moving |= overlays_pending();  // a held-back picture still has to go out
   }
@@ -6051,7 +7041,7 @@ void App::frame() {
 void App::open_home_settings() {
   const double t = now();
   play_.in.home_covers = store_.home_covers;
-  play_.in.home_floor_s = ui_base_scale(dpi_, -1);
+  play_.in.home_floor_s = home_floor_scale(dpi_, store_.ui_scale);
   play_.open_settings_over_home(home_.settings_anchor(), t, home_.settings_beside(), home_.settings_column());
   home_settings_ = true;
   home_.settings_lit = true;
@@ -6793,14 +7783,27 @@ double App::scale_for(int cw, int ch, int choice) const {
 // The player's own scale: portrait windows raise it (a compact dock), and so does music framed
 // close (Cover or Tall: the compact music bar), so its few controls are not lost in the window.
 double App::play_scale(int choice) const { return play_scale_from(s_, choice); }
+// (1.5, 10/12) the player's view sized for what is on screen: over the home (its Settings), the
+// home's own scale. The player's raises (a film's bar along the width, music's compact and wide
+// frames) are the player's: a song last played kept them for the home's Settings, and full screen
+// left there by the arrow gave Settings the full screen's scale until the window changed size
+double App::view_scale() const { return mode_ == Mode::Home ? s_ : play_scale(store_.ui_scale); }
 // (1.4.2) the same rule from a given interface scale (the one the window will have mid-drag)
 double App::play_scale_from(double base, int choice) const {
   if (mini_player_) return base;  // (one scale for the whole mini player: its bar and its menus; see mini_scale)
   // (music keeps the screen's own size in a tall window: the film's portrait bar is raised to fill
   // the width, but music's bar is short and its words grew with it, far too big)
-  double ps = audio_only_ ? base : portrait_scale(base, cw_, ch_, choice);
+  // (1.5, 9/12) a film's bar: one staircase along the width, up to the widest window this monitor
+  // holds (film_bar_scale: dragging an edge never takes it back and forth)
+  double ps = base;
+  if (!audio_only_) {
+    MONITORINFO mi{sizeof(mi)};
+    const int mon_w = GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi) ? (int)(mi.rcMonitor.right - mi.rcMonitor.left) : cw_;
+    const int min_w = (int)(240 * ui_window_base_scale(dpi_, kDefaultUiSize));
+    ps = std::max(base, film_bar_scale(dpi_, cw_, ch_, choice, min_w, mon_w));
+  }
   if (audio_only_ && music_frame_stacked(music_frame_for(cw_, ch_, music_frame_scale(dpi_, cw_, ch_, choice))))
-    ps = std::max(ps, music_compact_scale(base, cw_, ch_, choice, ui_base_scale(dpi_, choice)));
+    ps = std::max(ps, music_compact_scale_for(dpi_, base, cw_, ch_, choice));  // (the small size: small_of, inside)
   // (Micro and the strip: the screen's standard size, see music_small_scale)
   if (audio_only_ && cover_scene_) {
     const MusicFrame f = music_frame_for(cw_, ch_, music_frame_scale(dpi_, cw_, ch_, choice), music_frame_, dpi_ / 96.0);
@@ -6835,6 +7838,7 @@ void App::rescale() {
   relayout();
   // the phone remote's scene and the news over the window: laid out at the new scale too (they
   // followed only the window's own moves and sizes)
+  scene_.set_corner(overlay_corner()); news_host_.set_corner(overlay_corner());
   scene_.follow(hwnd_, s_);
   news_host_.follow(hwnd_, s_);
 }
@@ -6848,9 +7852,9 @@ void App::relayout() {
   // let go, as its Settings panel is (see WM_SIZE): the two agree at every step, the panel beside
   // or above the right line, and nothing changes again on release
   home_.set_size(cw_, ch_, play_.in.sizing_base > 0 ? play_.in.sizing_base : s_);
-  play_.in.home_floor_s = ui_base_scale(dpi_, -1);  // (the home's Settings: see PlayInput::home_floor_s)
+  play_.in.home_floor_s = home_floor_scale(dpi_, store_.ui_scale);  // (the home's Settings: see PlayInput::home_floor_s)
   welcome_size();
-  play_.set_base_scale(s_); play_.resize(cw_, ch_, play_scale(store_.ui_scale));
+  play_.in.whole_px = whole_size(store_.ui_scale); play_.set_base_scale(s_); play_.resize(cw_, ch_, view_scale());
   if (mode_ == Mode::Home && home_settings_) play_.move_over_home(home_.settings_anchor(), home_.settings_beside(), home_.settings_column());  // (15/11: it stayed where the old size had it)
   if (mode_ == Mode::Play) {
     music_fit_window();  // the cover follows the window, also mid-drag
@@ -6870,7 +7874,7 @@ void App::relayout() {
 std::string App::sub_languages() const {
   wchar_t loc[LOCALE_NAME_MAX_LENGTH] = {};
   GetUserDefaultLocaleName(loc, LOCALE_NAME_MAX_LENGTH);
-  return track_lang::order(engine_cfg_.slang, i18n::tag(i18n::language()), narrow(loc));
+  return track_lang::order("", i18n::tag(i18n::language()), narrow(loc));
 }
 
 void App::apply_language(bool relayout) {
@@ -6888,7 +7892,7 @@ void App::apply_language(bool relayout) {
   if (cw_ > 0 && ch_ > 0) {
     home_.relayout();
     welcome_size();
-    play_.set_base_scale(s_); play_.resize(cw_, ch_, play_scale(store_.ui_scale));
+    play_.in.whole_px = whole_size(store_.ui_scale); play_.set_base_scale(s_); play_.resize(cw_, ch_, view_scale());
     if (mode_ == Mode::Home && home_settings_) play_.move_over_home(home_.settings_anchor(), home_.settings_beside(), home_.settings_column());
     if (mode_ == Mode::Play) music_fit_window();  // (the words' new width: the composition follows)
   }
@@ -7452,7 +8456,6 @@ void App::reset_atmosphere(bool keep_music_light) {
   accent_k_target_ = 0;
   play_.in.accent = accent_target_;
   play_.in.accent_k = 0;
-  play_.in.scene = {}; ++play_.in.scene_revision;
   accent_want_ = -1;
   accent_req_t_ = -10;
   accent_media_t_ = -1;
@@ -7546,6 +8549,16 @@ bool App::step_atmosphere(double dt) {
     // shows them.) With reduced motion a new shot changes the whole halo at once (no bloom).
     light_flow_.set_motion(!reduce_motion());
     gliding |= light_flow_.step(play_.in.time, dt, e, li);
+    // (1.5) the light around the window follows the film's picture ("imagem"), on its glide: its
+    // colour as the film's intensity, its brightness as the film's light and contrast
+    const PictureLevels& pl = picture_glide_.shown();
+    if (!pl.plain())
+      for (int z = 0; z < FrameColors::kZones; ++z) {
+        double r = e[z].r, g = e[z].g, b = e[z].b;
+        picture_tint(pl, r, g, b);
+        e[z] = {(uint8_t)std::lround(r), (uint8_t)std::lround(g), (uint8_t)std::lround(b)};
+        li[z] = picture_light(pl, li[z]);
+      }
   }
   bool redraw = false;
   if (moving && mode_ == Mode::Play) {
@@ -7803,11 +8816,26 @@ void App::on_play_mouse(int x, int y) {
   if (mode_ != Mode::Play || closing_video_) return;
   if (x == last_cursor_.x && y == last_cursor_.y) return;
   last_cursor_ = {x, y};
+  let_go_if_released();
   if (!play_.dock_visible()) play_.changed(now()); // catch up the clock before showing the cached dock
   play_.set_shift(GetKeyState(VK_SHIFT) < 0);  // (a dragged bar: centred while Shift is held)
   play_.mouse_move(x, y, now());
   run_actions();
   kick();
+}
+
+// (1.5, 12/12) a gesture still held with the button up: its release was lost on the way (the
+// engine's window gone, the message dropped). It is let go where the pointer last was, before a
+// move drags anything (the mouse's left button, the right one if they are swapped). Asked by every
+// path that moves a held control: the window's moves and the frame's own look at the pointer while
+// dragging (that one came first and took the move, so the window's check never ran: 12/12, video)
+void App::let_go_if_released() {
+  if (!play_.dragging() || play_.win_dragging()) return;
+  const int vk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+  if ((GetAsyncKeyState(vk) & 0x8000) || (GetKeyState(VK_LBUTTON) & 0x8000)) return;
+  log("pointer: a held control's release never came; let go");
+  play_.release_lost(now());
+  run_actions();
 }
 
 // The engine's video window lives on the engine's thread, and Windows ties its input to ours.
@@ -7816,6 +8844,9 @@ void App::on_play_mouse(int x, int y) {
 void App::release_video_window() {
   closing_video_ = true;
   g_hide_cursor = false;
+  // (1.5, 12/12) from here until the next file loads the buttons are not heard: a button held now
+  // (the timeline clicked at 95% of a song) would never be let go. Its gesture ends now
+  play_.drop_gesture(now());
   if (mpv_win_ && IsWindow(mpv_win_)) {
     if (auto original = GetPropW(mpv_win_, kMpvOriginalProc))
       SetWindowLongPtrW(mpv_win_, GWLP_WNDPROC, (LONG_PTR)original);  // unhook
@@ -7901,7 +8932,8 @@ void App::quit_now() {
   folder_scan_.reset();
   folder_reader_.reset(); folder_list_.reset();
   remote_path_worker_.reset(); remote_path_jobs_.clear(); ++remote_path_epoch_;
-  for (UINT_PTR t : {T_ANIM, T_POLL, T_WAKE, T_SAVE, T_THUMB, T_PERSIST, T_GEOM, T_PREVIEW, T_FINE, T_MAINTENANCE, T_REMOTE, T_REMOTE_START, T_NEXT, T_NEWS, T_FOLDER, T_QUEUE, T_VOLUME, T_REMOTE_PATH, T_SEEK_FADE, T_HOME_SHOT, T_HELPER_REST, T_SKIP_DIP, T_AUDIO_DEVICE, T_MEMORY_BACK, T_SUB_SYNC, T_CLOSE_GAIN}) KillTimer(hwnd_, t);
+  for (UINT_PTR t : {T_ANIM, T_POLL, T_WAKE, T_SAVE, T_THUMB, T_PERSIST, T_GEOM, T_PREVIEW, T_FINE, T_MAINTENANCE, T_REMOTE, T_REMOTE_START, T_NEXT, T_NEWS, T_FOLDER, T_QUEUE, T_VOLUME, T_REMOTE_PATH, T_SEEK_FADE, T_HOME_SHOT, T_HELPER_REST, T_SKIP_DIP, T_AUDIO_DEVICE, T_MEMORY_BACK, T_SUB_SYNC, T_CLOSE_GAIN, T_ONLINE, T_ACCOUNT, T_USAGE, T_DPI, T_ACCOUNT_SHOW}) KillTimer(hwnd_, t);
+  if (account_.held) { sub_account::wipe(account_.held->session.token); account_.held.reset(); }
   // (17/11) the light goes out with the window, in the time of Windows' closing animation (0.15 s:
   // longer, the light outlived the window). (28/11) The whole light, by its opacity alone, from the first
   // frame, and on a thread of its own that starts before anything else here: the focus leaving the
@@ -8148,10 +9180,14 @@ static std::string vk_name(WPARAM vk) {
 
 LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
   if (m == taskbar_created_ && taskbar_created_) { taskbar_.created(hwnd_); taskbar_sync(); return 0; }
-  if (m == WM_COMMAND && TaskbarButtons::is_click(w)) { taskbar_command(LOWORD(w)); return 0; }
+  // A button under the taskbar's preview: Windows is showing the window itself while the pointer
+  // is on the preview (Aero Peek), even with a full-screen app over it. Cue counts as in view for a
+  // moment, or the next song came up on that peek without its title (29/11: the author's video).
+  if (m == WM_COMMAND && TaskbarButtons::is_click(w)) { peek_until_ = now() + kPeekHold; set_hidden(false); taskbar_command(LOWORD(w)); return 0; }
   switch (m) {
     case WM_ACTIVATE:
       click_activated_t_ = LOWORD(w) == WA_CLICKACTIVE ? now() : 0;
+      if (LOWORD(w) != WA_INACTIVE) caps_refresh();  // (Caps Lock may have changed in another window)
       break;
     case WM_ACTIVATEAPP:
       if(!w&&!closing_app_) {play_.cancel_queue_gesture();ensure_anim();}
@@ -8168,6 +9204,9 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
       if (closing_app_) return FALSE;
       std::vector<std::string> files;
       if (!SingleInstance::decode(reinterpret_cast<const COPYDATASTRUCT*>(l), files)) return FALSE;
+      // (1.5, QA) this Cue's lines still in memory go to cue.log first: the second start writes its
+      // own line when this answer reaches it, and it lands after them, in the order things happened
+      cue_log_flush();
       // Copy before the sender exits, then open on our normal event loop.
       // Rapid launches coalesce to the latest request.
       // (several files selected in Explorer and opened at once arrive as one launch each: they are
@@ -8324,10 +9363,16 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
       on_home_thumb(reinterpret_cast<RecentThumbResult*>(l));
       return 0;
     case WM_APP_SUB_SYNC: sync_answer((SubSyncer::Answer*)l); return 0;
+    case WM_APP_ONLINE: online_answer(w, l); return 0;
     case WM_APP_SOUND_PARTS: {
       if (w == 1) {  // the look-up (sound_tick)
         std::unique_ptr<SoundFinder::LookUp> r(reinterpret_cast<SoundFinder::LookUp*>(l));
         if (r && !closing_app_) sound_looked_up(*r);
+        return 0;
+      }
+      if (w == 2) {  // (1.5) a recording's tracks compared (track_mix.h)
+        std::unique_ptr<TrackMixFinder::Answer> a(reinterpret_cast<TrackMixFinder::Answer*>(l));
+        if (a && !closing_app_) mix_answer(*a);
         return 0;
       }
       // the sound helper answered: the parts it found for the film playing, if it is the one
@@ -8476,6 +9521,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
       apply_window_corners();
       cw_ = LOWORD(l);
       ch_ = HIWORD(l);
+      if (dpi_change_.at >= 0) ++dpi_change_.sizes;
       // an edge held (not only a move): the light around the window steps out until it is let go
       if (in_sizemove_ && !resizing_ && (cw_ != sizemove_start_.cx || ch_ != sizemove_start_.cy)) resizing_ = true;
       // (1.4.2, Biel 26/11) the menus mid-drag: laid out in the scale the window will have when the
@@ -8515,6 +9561,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
         double ns = scale_for(tw, th, store_.ui_scale);  // (the mini player keeps the interface's own size)
         if (ns != s_) {
           s_ = ns;
+          if (dpi_change_.at >= 0) ++dpi_change_.scales;
           trace("ui scale " + std::to_string(s_));
           // previews already decoded stay (a size off for a while costs nothing); restarting the
           // preview engine here is what used to make fullscreen changes stutter
@@ -8536,6 +9583,11 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
       return 0;
     }
     case WM_DPICHANGED: {
+      // (1.5) how long fitting the new scale takes, and how often the window and the interface change
+      // meanwhile: said 1.5 s later (dpi_change_settled)
+      const double dpi_t0 = now();
+      dpi_change_ = {dpi_t0, dpi_, HIWORD(w), s_, 0, 0, 0};
+      struct Timed { App* a; double t0; ~Timed() { a->dpi_change_.handler_ms = (a->now() - t0) * 1000; SetTimer(a->hwnd_, T_DPI, 1500, nullptr); } } timed{this, dpi_t0};
       dpi_ = HIWORD(w);
       refresh_display_rate();
       make_cursors();
@@ -8560,6 +9612,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
       // fading halo must not rebuild its pixel geometry in the middle of a glide.
       // (28/11: not while Cue closes: the light is going out on a thread of its own, see quit_now)
       if (!closing_app_) ambient_.follow(hwnd_, in_sizemove_ || geom_.on || home_enter_pending_ || fullscreen_transition_);
+      scene_.set_corner(overlay_corner()); news_host_.set_corner(overlay_corner());
       scene_.follow(hwnd_, s_);
       news_host_.follow(hwnd_, s_);
       break;
@@ -8570,7 +9623,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
       // medium size's: the larger sizes do not make the smallest window larger (at "maior" a
       // film's window could not get under 1280 x 720 px at 150%); in a window that small, their
       // pixels step down to what it holds (ui_scale fits the 320 x 180 canvas)
-      double bs = ui_base_scale(dpi_, kDefaultUiSize);
+      double bs = ui_window_base_scale(dpi_, kDefaultUiSize);  // (half steps: see ui_window_base_scale)
       mm->ptMinTrackSize.x = 240 * bs;  // narrow enough for a portrait video, the dock recomposes
       mm->ptMinTrackSize.y = 180 * bs;
       // playing, the window stops where the player still looks right: a film keeps a bar that
@@ -8720,6 +9773,14 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
       else if (w == T_HOME_FOLDER) on_home_folder_timer();
       else if (w == T_WARM) warm_shaders_check();
       else if (w == T_SUB_SYNC) { KillTimer(hwnd_, T_SUB_SYNC); if (!sync_track_.empty()) sync_start(false, false, false); }
+      else if (w == T_ONLINE) { KillTimer(hwnd_, T_ONLINE); online_consider(); }
+      else if (w == T_ACCOUNT) account_tick();
+      else if (w == T_ACCOUNT_SHOW) {
+        KillTimer(hwnd_, T_ACCOUNT_SHOW);
+        if (account_.held) account_told(std::move(account_.held));
+      }
+      else if (w == T_USAGE) usage_tick();
+      else if (w == T_DPI) dpi_change_settled();
       else if (w == T_MAINTENANCE) {
         // a state.json from before 1.4 held the phones' credentials in the clear: sealed once,
         // after the start has settled (also when the remote stays off)
@@ -8743,7 +9804,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
         KillTimer(hwnd_, T_NEXT);
         auto target = next_advance_.take();
         if (!target.empty() && mode_ == Mode::Play && !next_cancelled_ && !store_.loop && remote_timer_ != -1 && next_auto_)
-          {if(queue_.active()) {if(auto* i=queue_following())queue_play(i->id);} else open(std::move(target));}
+          {if(queue_.active()) {if(auto* i=queue_next_chosen())queue_play(i->id);} else { open(std::move(target)); folder_advance_ = true; }}
       }
       else if (w == T_QUEUE) { queue_thumbnail_tick(); }
       else if (w == T_VOLUME) step_volume();
@@ -8860,7 +9921,7 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
         step("taskbar");
         // twice a second (15 polls at full pace, 5 at 10 a second; at rest, every 15th as before)
         hidden_poll_ += poll_ms_ == poll_pace::kStill ? 3 : 1;
-        if (hidden_poll_ >= 15) { hidden_poll_ = 0; set_hidden(covered()); }
+        if (hidden_poll_ >= 15) { hidden_poll_ = 0; set_hidden(covered() && now() >= peek_until_); }
         step("covered check");
         check_memory();
         play_.in.previews_off = preview_.failed || helper_memory_rest_;
@@ -9041,15 +10102,53 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
       }
       return 0;
     case WM_CHAR:
+      // (1.5) the account's fields have the keyboard: what is typed goes there, never to the player
+      // (a character outside the first plane comes in two halves)
+      if (mode_ == Mode::Play && play_.typing()) {
+        if (w >= 0xD800 && w <= 0xDBFF) { typed_high_ = (wchar_t)w; return 0; }
+        std::wstring one;
+        if (w >= 0xDC00 && w <= 0xDFFF) { if (typed_high_) { one += typed_high_; one += (wchar_t)w; } }
+        else if (w >= 0x20 && w != 0x7f) one += (wchar_t)w;
+        typed_high_ = 0;
+        if (!one.empty()) {
+          std::string u = narrow(one);
+          play_.type_text(u, now());
+          sub_account::wipe(u);
+          SecureZeroMemory(one.data(), one.size() * sizeof(wchar_t));
+          run_actions();
+          ensure_anim();
+        }
+        return 0;
+      }
       // ? is wherever the keyboard layout puts it: read as the character it types
       if (w == L'?') { key("?", false, false); return 0; }
       // (19i) and the speed's keys, which only the engine's window knew (after a click on the picture)
       if (w == L'[' || w == L']' || w == L'\\') { key(std::string(1, (char)w), false, false); return 0; }
+      // (1.5) , and . : a frame back or on, wherever the layout puts them
+      if (w == L',' || w == L'.') { key(std::string(1, (char)w), false, false); return 0; }
+      break;
+    case WM_KEYUP:
+      if (w == VK_CAPITAL) caps_refresh();  // (1.5, 5/12: the account page's "caps lock ligado")
       break;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
+      if (w == VK_CAPITAL) { caps_refresh(); return 0; }
       if (m == WM_SYSKEYDOWN && w != VK_RETURN) break;
       bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+      // (1.5) the account's fields have the keyboard: their keys, and none of the player's shortcuts
+      // (no copy or cut: Ctrl+C and Ctrl+X do nothing; Ctrl+V pastes the clipboard's first line)
+      if (m == WM_KEYDOWN && mode_ == Mode::Play && play_.typing()) {
+        if (w == VK_BACK) play_.type_key(ctrl ? "ctrl-back" : "back", shift, now());
+        else if (w == VK_TAB) play_.type_key("tab", shift, now());
+        else if (w == VK_RETURN) play_.type_key("enter", shift, now());
+        else if (w == VK_ESCAPE) play_.type_key("esc", shift, now());
+        else if (ctrl && w == 'V') account_paste();
+        else if (ctrl && w == 'A') play_.type_key("select-all", shift, now());  // (Biel, 5/12)
+        else if (w == VK_DELETE) play_.type_key("delete", shift, now());
+        run_actions();
+        ensure_anim();
+        return 0;
+      }
       const bool digit=(w>='0'&&w<='9')||(w>=VK_NUMPAD0&&w<=VK_NUMPAD9);
       if (digit && ((l & (1LL<<30)) || GetKeyState(VK_LWIN)<0 || GetKeyState(VK_RWIN)<0)) return 0;
       if (m == WM_SYSKEYDOWN && w == VK_RETURN) { if (mode_ == Mode::Play) toggle_fullscreen(); return 0; }
@@ -9071,13 +10170,14 @@ LRESULT App::handle(UINT m, WPARAM w, LPARAM l) {
     case WM_CLOSE:
       if (closing_app_) return 0;
       closing_app_ = true;
+      sub_online::want(~0ull);  // (1.5, 6/12: a look or a download on its way sends nothing more)
       quit_now();  // does not return
       return 0;
     case WM_ENDSESSION:
       // Windows is logging off or shutting down (no WM_CLOSE comes): keep the place in the film
       if (w) { save_position(); save_now(true); erase_commit(true); }
       return 0;
-    case WM_DESTROY: media_controls_.detach(); sound_finder_.stop(); sub_syncer_.stop(); PostQuitMessage(0); return 0;
+    case WM_DESTROY: media_controls_.detach(); sound_finder_.stop(); track_mix_finder_.stop(); sub_syncer_.stop(); PostQuitMessage(0); return 0;
   }
   return DefWindowProcW(hwnd_, m, w, l);
 }
@@ -9224,9 +10324,9 @@ void App::skip_to(double t) {
 void App::step_dip(double t) {
   auto ease = [](double k) { k = std::clamp(k, 0.0, 1.0); return k * k * (3 - 2 * k); };
   auto level = [&](double dark) {  // 0 as it was, 1 black and silent
-    char b[16];
-    std::snprintf(b, sizeof b, "%d", (int)std::lround(-100 * dark));
-    mpv_.set_async("brightness", b);
+    // (1.5: given with the film's picture, which it takes to black whatever its contrast)
+    dip_dark_ = dark;
+    send_picture();
     if (!play_.in.paused) set_switch_gain(1 - dark);
   };
   if (!mpv_ok_ || dip_stage_ == 0) { end_dip(); return; }
@@ -9252,6 +10352,7 @@ void App::end_dip() {
   KillTimer(hwnd_, T_SKIP_DIP);
   if (dip_stage_ == 0) return;
   dip_stage_ = 0;
-  if (mpv_ok_) mpv_.set_async("brightness", "0");
+  dip_dark_ = 0;
+  send_picture();
   set_switch_gain(1);
 }

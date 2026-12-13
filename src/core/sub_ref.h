@@ -50,6 +50,11 @@ struct ReadStats {
 bool read_tracks(const std::string& path, std::vector<Track>& out, ReadStats* stats = nullptr, bool with_text = false,
                  int text_number = -1);
 
+// (1.5, 9/12) A track's first lines' words only, for its language (text_lang.h): at most `lines`
+// of them, through the file's index alone (a Matroska file without Cues, or an MP4 without its
+// sample table, is not walked: "" then). Every other track is left alone. A few dozen seeks.
+std::string first_words(const std::string& path, int text_number, size_t lines);
+
 // One track as a Subtitle (its non-speech lines marked when it has text).
 subsync::Subtitle as_subtitle(const Track& t);
 

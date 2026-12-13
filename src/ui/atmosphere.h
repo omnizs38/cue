@@ -22,7 +22,7 @@ struct FrameColors {
 FrameColors analyze_frame(const uint32_t* px, int w, int h);
 
 // Moves `cur` toward `target` with a time constant `tau` (seconds): never a jump at a cut (the
-// dock's accent; the halo breathes, see LightBreath).
+// dock's accent; the halo's zones glide in OKLab, see core/light_flow.h).
 struct ColorSmoother {
   double r = 255, g = 255, b = 255, k = 0;
   bool primed = false;
@@ -37,21 +37,3 @@ struct Lab { double L = 0, a = 0, b = 0; };
 Lab to_oklab(Rgb c);
 Rgb from_oklab(const Lab& c);
 
-// The room's light (the halo's zones), 17/11: every change is a breath, four stages in a row in OKLab
-// (an S that starts with no jolt, gathers and lands softly). One curve for all: a new sample only
-// retargets it, so nothing restarts or changes speed at once (the S of 16r was switched off half way
-// by the next gradual sample, and each gradual sample used to set off at full speed). `tau` is each
-// stage's time; when it changes (a cut is shorter), the glide eases into the new pace.
-struct LightBreath {
-  static constexpr int kStages = 4;
-  double s[kStages][4]{};     // each stage: L, a, b (OKLab) and the light
-  double tau = 0, tau_to = 0;
-  Lab target_lab{};
-  Rgb target_rgb{};
-  bool primed = false, resting = true;
-  Rgb out{};
-  double k = 0;
-  // true while it still moves (the frame loop keeps running for it)
-  bool step(Rgb target, double target_k, double dt, double stage_tau);
-  Rgb rgb() const { return out; }
-};

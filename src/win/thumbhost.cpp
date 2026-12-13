@@ -1,4 +1,5 @@
 #include "thumbhost.h"
+#include "helper_job.h"
 #include "../core/detached_thread.h"
 
 #include <algorithm>
@@ -224,6 +225,10 @@ int thumb_host_main(bool hardware_test) {
   o("hr-seek", "no"); o("vd-lavc-threads", threads.c_str());
   o("vd-lavc-skiploopfilter", "all"); o("vd-lavc-fast", "yes");
   o("sws-scaler", "fast-bilinear"); o("cache", "no"); o("demuxer-readahead-secs", "0");
+  // (1.5, security) a file opened on its own (no one chose it) is read alone: nothing it points to
+  // (a playlist's entries, another file, a network address) is opened. mpv's manual advises this
+  // for files scanned automatically, as thumbnails are
+  o("access-references", "no");
   o("load-scripts", "no"); o("ytdl", "no"); o("osd-level", "0"); o("input-default-bindings", "no");
   o("msg-level", "all=no");
   if (m.api().initialize(m.handle()) < 0 || !m.api().command_ret) { reply(out, ThumbMsg::Gone, 0, 0); return 1; }
@@ -473,11 +478,8 @@ bool ThumbClient::start(HWND notify, UINT msg) {
   close_child();
   if (!ok) return false;
   s->proc = pi.hProcess;
-  s->job = CreateJobObjectW(nullptr, nullptr);
-  JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
-  li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-  if (!s->job || !SetInformationJobObject(s->job, JobObjectExtendedLimitInformation, &li, sizeof li) ||
-      !AssignProcessToJobObject(s->job, s->proc)) {
+  s->job = helper_job::create();  // (ends with Cue; one process, no clipboard: helper_job.h)
+  if (!s->job || !AssignProcessToJobObject(s->job, s->proc)) {
     s->stop(false); CloseHandle(pi.hThread); return false;
   }
   state_ = s;

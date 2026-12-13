@@ -313,6 +313,55 @@ int main() {
     assert(count(p.take_actions(), PA::SubDelay) == 0);
     checks += 9;
   }
+  // (1.5, 11/12, Biel's PC) the menu grows upwards over the bar as the delay's row comes and goes,
+  // never down over the bar (keeping the switch still under the pointer covered the bar's buttons)
+  for (double scale : {1.0, 2.0}) {
+    PlayView p;
+    film(p, 1, 0);
+    p.resize(1280, 720, scale);
+    double now = 1;
+    p.reset(now); p.changed(now);
+    p.open_panel(PlayView::Panel::CC, PlayView::B_CC, now);
+    for (int i = 0; i < 40; ++i) { now += 1 / 60.0; p.tick(now, 1 / 60.0); }
+    p.take_actions();
+    const int bottom = p.panel_rect().b();
+    for (int round = 0; round < 3; ++round) {
+      const int t = row_of(p, PlayView::R_SUB_SYNC_AUTO);
+      const Rect pr = p.panel_rect();
+      const int cx = pr.x + p.rows_[(size_t)t].r.r() - 10, cy = pr.y + p.rows_[(size_t)t].r.cy();
+      p.mouse_move(cx, cy, now); p.mouse_down(cx, cy, now); p.mouse_up(cx, cy, now);
+      for (int i = 0; i < 40; ++i) { now += 1 / 60.0; p.tick(now, 1 / 60.0); }
+      auto acts = p.take_actions();
+      assert(count(acts, PA::SubSyncMode) == 1 && p.panel_ == PlayView::Panel::CC);
+      assert(p.in.sub_sync_mode == (round % 2 == 0 ? 0 : 1) && (row_of(p, PlayView::R_DELAY) >= 0) == (round % 2 == 0));
+      assert(std::abs(p.panel_rect().b() - bottom) <= 1 && p.panel_rect().b() <= p.dock_rect().y);
+      checks += 3;
+    }
+  }
+  // (1.5, 11/12, Biel's PC) the film paused, nothing drawn for seconds: turned off, the delay's row
+  // still comes in whole (its time counted from the last frame: it came in at no height and stayed)
+  {
+    PlayView p;
+    film(p, 1, 0);
+    p.in.paused = true;
+    p.resize(1700, 956, 1.75);
+    double now = 1;
+    p.reset(now); p.changed(now);
+    p.open_panel(PlayView::Panel::CC, PlayView::B_CC, now);
+    for (int i = 0; i < 40; ++i) { now += 1 / 60.0; p.tick(now, 1 / 60.0); }
+    p.take_actions();
+    const int h_on = p.panel_rect().h;
+    const int t = row_of(p, PlayView::R_SUB_SYNC_AUTO);
+    const Rect pr = p.panel_rect();
+    const int cx = pr.x + p.rows_[(size_t)t].r.r() - 10, cy = pr.y + p.rows_[(size_t)t].r.cy();
+    now += 6;  // (idle: no frames)
+    p.mouse_move(cx, cy, now); p.mouse_down(cx, cy, now); p.mouse_up(cx, cy, now);
+    bool kept_moving = true;
+    for (int i = 0; i < 30; ++i) { now += 1 / 60.0; kept_moving &= p.tick(now, 1 / 60.0) || i > 20; }
+    assert(p.in.sub_sync_mode == 0 && row_of(p, PlayView::R_DELAY) >= 0 && kept_moving);
+    assert(std::abs(p.panel_rect().h - h_on - (int)std::lround(18 * p.cc_scale_)) <= 2);
+    checks += 2;
+  }
   std::printf("Subtitle sync: the switch per film at 4 scales (click and Enter), the delay's row coming and going with the menu's height, "
               "pictures with the delay alone, listening (the light in the words, still with reduce motion) and Esc on the row, the a key and its place on the keys sheet, the notice's undo, "
               "each track's own timing in state.json, the menu asking for a look and the switch at work in the film's colour, the bar left alone, the delay's reset and its held buttons (%d checks) passed\n", checks);

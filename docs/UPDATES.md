@@ -12,7 +12,7 @@ GET https://api.github.com/repos/tinypeep/cue/releases/latest
 
 Checks run every 3 days after launch on a low-priority maintenance thread, or manually from About Cue. Failed offline checks retry on a later launch. The tag must be newer than `CUE_VERSION`; drafts and prereleases are excluded by this API endpoint.
 
-The updater selects an `.exe` asset containing `setup` in its name, downloads over HTTPS, and checks size, GitHub's SHA-256 `digest`, and executable signature bytes. The installer checks payload CRC-32 before writing files. These checks do not imply a digitally signed executable.
+The updater selects an `.exe` asset containing `setup` in its name, downloads over HTTPS, and checks size, GitHub's SHA-256 `digest`, and executable signature bytes. A release whose installer has no `sha256:` digest, or no author's signature (`.sig`), is still shown, but "update" opens its page instead of downloading: Cue could not verify it (the digest rule from pull request #29, omnizs38). The installer checks payload CRC-32 before writing files. These checks do not imply a digitally signed executable.
 
 An update appears on the home screen, in More, and in About. It can be skipped for that version. Updating saves playback position, closes Cue, runs the installer with `--update`, and reopens the app.
 

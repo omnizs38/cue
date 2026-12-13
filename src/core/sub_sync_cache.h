@@ -62,6 +62,29 @@ std::vector<std::string> keep_copies(std::vector<RecentItem>& recents, int64_t n
 // were last of use)
 std::vector<std::string> keep_copies(SettingsStore& store, int64_t now);
 
+// (1.5, 8/12, Biel: "teve uma instância que ele passou a legenda de outro filme") A corrected
+// copy's name is never one used before. They were numbered by the order of a session's syncs
+// (1, 2, 3 from each start), so one session's second copy wrote over an earlier session's second
+// copy, which another film's memory still named: "Undertone" opened with the lines of "Camp
+// Miasma", corrected the same afternoon. Now the name is the moment it is written (in 100 ns
+// steps) mixed with the process and the sync's number: 16 hexadecimal digits.
+std::string copy_stem(uint64_t moment, uint64_t process, uint64_t job);  // "sub-sync-copy-0123456789abcdef"
+// A copy named the old way (a session's number: by now perhaps another film's): not trusted; its
+// film is heard again (once) and gets a copy of its own
+bool copy_trusted(const std::string& path);
+
+// (1.5, 8/12) The helper's scratch, in Cue's folder under fixed names: its answer (kScratch, the
+// app's own: deleted by it before and after every run) and what only the helper touches while it
+// works, the two files of samples it takes turns with (kScratchSamples: "sub-sync.tmp.a.pcm" and
+// ".b.pcm") and its answer while half written (".part"). A helper ended in the middle (a film or
+// Cue closed while it listened) left those behind, about 200 kB (seen on the Biel's PC, 8/12).
+// Cue's tidy at start deletes them, and never while a helper works, this Cue's or another's
+// (win/sub_sync.cpp: the helper holds a lock the whole time it works; the tidy only takes it
+// when it is free, without waiting). Only these names: never a copy, nothing else in the folder.
+inline constexpr const char* kScratch = "sub-sync.tmp";
+inline constexpr const char* kScratchSamples[2] = {".a.pcm", ".b.pcm"};
+std::vector<std::string> scratch_leftovers();  // the names above, in Cue's folder
+
 // Of the files found in the copies' folder (name, size, last written), the ones to delete: not
 // kept, or past kCopyBytes (the oldest first).
 struct FoundCopy { std::string path; uint64_t size = 0; int64_t written = 0; };

@@ -493,27 +493,147 @@ inline std::string audio_mix_graph(const std::vector<int64_t>& ids, bool wavefor
   return waveform ? g + ",asplit=2[ao][cue_wave];" + audio_visual_tail(cover, scene, look, fps) : g + "[ao]";
 }
 
+// (1.5) "volume equilibrado": a film's loud sounds held down and its voice forward, the engine's
+// filters only (measured in the 1.5 study, tools/medir_som: of dynaudnorm, loudnorm, speechnorm and
+// compressors, the one that starts right after every jump, holds nothing back and leaves the pauses
+// alone). Three steps:
+//   - a surround film comes down to stereo with its centre (where the voice is) a little forward
+//     and the surrounds back; a stereo film passes as it is (the same downmix as the engine's own,
+//     not normalized, but for those two levels; the LFE is left out, as the engine's own does);
+//   - a gentle compressor: over -24 dB, a third of what passes; 1 dB up, so the voice stays where
+//     it was (+0.2 dB on a stereo film, +1.5 dB on a 5.1) and only the loud parts come down
+//     (an explosion 24 dB over the voice ends 11 to 9 dB over it);
+//   - a limiter at -1 dB: a downmix never clips (a 5.1 explosion reached +5.3 dBFS without it).
+// The volume and the jumps' fades come after all of it (the engine applies its gain at the output).
+// (1/12, Biel: it was on for a music video) "volume equilibrado" only for a film or an episode, 10
+// minutes or longer, the same line the subtitles found online draw (a clip, a trailer, a music
+// video keep the dynamics they were mixed with)
+// (7/12, Biel: "uns pop-ins no áudio com o volume equilibrado ligado") A compressor hears a loud
+// sound only as it plays: for its first 20 ms (a song's: 40) the sound went out at full level, then
+// came down. An explosion came in 9 dB louder than it went on, a chorus after a soft verse 10.6 dB:
+// a pop at every loud start. Now the engine's compander does it, looking ahead (its `delay`: the
+// sound waits 12 ms, a song's 20, while its level is already read), so the gain is down when the
+// loud part arrives: the explosion 2.1 dB over 0.3 s (its peaks still coming in), the door 1.6,
+// the chorus 1.3 (tools/medir_estalos.py). The same steps as the compressor's (over -24 dB a third of
+// what passes; a song's over -26, a quarter), its makeup set so the voice and the songs come out
+// where they did. Its timestamps stay the sound's (the wait is the engine's: lips and voice stay
+// together); a side-chain compressor after a delay listened ahead as well, but numbered its sound
+// from zero when put in mid-film: the engine heard a jump back to the start.
+inline constexpr double kEvenMinMinutes = 10;
+inline constexpr double kEvenLookahead = 0.012;  // s, a film's (a song's: 0.020)
+inline const char* even_volume_af() {
+  return "@cueeven:lavfi=[aresample=ochl=stereo:clev=1:slev=0.5:rematrix_maxval=1000,"
+         "compand=attacks=0.003:decays=0.4:points=-90/-90|-24/-24|0/-16|20/-9.3:soft-knee=3:gain=1.5:delay=0.012,"
+         "alimiter=limit=-1dB:attack=5:release=60:level=0:latency=1]";
+}
+
+// (1.5, 7/12, Biel: "a pessoa pode escolher se ele entra em música e filme, ou só música, ou só
+// filme"; the default, "smart", is what it always did) Where "volume equilibrado" acts. Kept as a
+// number in settings.json (written only when it is not smart)
+enum class EvenWhere { Smart = 0, Both = 1, Films = 2, Music = 3 };
+inline constexpr int kEvenWhereCount = 4;
+inline EvenWhere even_where_of(int v) { return v >= 0 && v < kEvenWhereCount ? (EvenWhere)v : EvenWhere::Smart; }
+inline const char* even_where_name(EvenWhere w) {
+  return w == EvenWhere::Both ? "both" : w == EvenWhere::Films ? "films" : w == EvenWhere::Music ? "music" : "smart";
+}
+inline EvenWhere even_where_named(const std::string& s) {
+  return s == "both" ? EvenWhere::Both : s == "films" ? EvenWhere::Films : s == "music" ? EvenWhere::Music : EvenWhere::Smart;
+}
+// Does it act on this file? A song: only when music is chosen. A video: smart keeps to films and
+// episodes of kEvenMinMinutes or more (a clip, a trailer, a music video keep their own dynamics;
+// a length not known yet waits for it), the other two choices that take videos take every one
+inline bool even_applies(EvenWhere w, bool song, double dur) {
+  if (song) return w == EvenWhere::Both || w == EvenWhere::Music;
+  if (w == EvenWhere::Music) return false;
+  if (w == EvenWhere::Smart) return dur >= kEvenMinMinutes * 60;
+  return true;
+}
+// A song's: no downmix (music keeps its channels as the engine plays them), a slower compressor
+// for music (an RMS one, 1.5 s back, a soft knee: it brings a loud master down towards a quiet one
+// without breathing on each beat) and the same limiter. Measured on songs mastered from -9 to -24
+// LUFS (ffmpeg's ebur128, 7/12): they come out between -17.6 and -22.4, 4.8 LU apart instead of
+// 14.6; a piece that goes from very soft to loud keeps most of its range (23 LU to 15). 0.06 s of
+// processor per minute of song. (7/12, the pops) The compander, 20 ms ahead, 10 ms in, 9.5 dB up:
+// the same songs between -17.2 and -22.4
+inline constexpr double kEvenLookaheadSong = 0.020;  // s
+inline const char* even_volume_music_af() {
+  return "@cueeven:lavfi=[compand=attacks=0.010:decays=1.5:points=-90/-90|-26/-26|0/-19.5|20/-14.5:soft-knee=8:gain=9.5:delay=0.020,"
+         "alimiter=limit=-1dB:attack=5:release=60:level=0:latency=1]";
+}
+// A song's whole filter chain: the light's meter first (it sees the song as it is), then the
+// even volume when it acts
+inline std::string song_af(bool meter, bool even) {
+  std::string af;
+  if (meter) af = "@cuelvl:lavfi=[astats=metadata=1:reset=1:measure_perchannel=Zero_crossings_rate:measure_overall=RMS_level]";
+  if (even) af += std::string(af.empty() ? "" : ",") + even_volume_music_af();
+  return af;
+}
+
 inline std::string lower_ascii(std::string s) {
   for (char& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
   return s;
 }
 
 // A recording made in parts (OBS: game, microphone, voice chat on their own tracks) rather than
-// a film with versions of the same sound (dubs, commentary): several audio tracks, none of them
-// tagged with a language, none named like an alternative. Only then do they play together
-// on their own; anything else waits for the person to choose it.
-inline bool looks_like_multitrack_recording(const std::vector<Track>& audios) {
+// a film with versions of the same sound (dubs, commentary). Only then do they play together on
+// their own; anything else waits for the person to choose it (the audio menu's "várias ao mesmo
+// tempo").
+//
+// (1.5, GitHub #25: a film with six audio tracks played them all at once) Tracks that name no
+// language and no alternative were taken as a recording; a film whose dubs carry no tags looks the
+// same. Now it takes a sign of a recording besides: the tracks named for what they hold ("Mic",
+// "Desktop Audio", "Discord", "Jogo"...), or the file named as recorders name it (OBS, Game Bar:
+// "2026-11-30 21-14-03"; ShadowPlay: "2026.11.30 - 21.14.03"; "Replay", "Clip"). And never when a
+// track is a surround mix (more than two channels) or the tracks are of different kinds: a
+// recorder writes them all alike, in stereo or mono.
+inline bool recording_file_name(const std::string& file_name) {
+  const std::string n = lower_ascii(file_name);
+  // (1.5, 6/12) whole words only: "The.Lobster.2015" and "Jobs.2013" hold "obs" and are films
+  auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (unsigned char)c >= 0x80; };
+  for (const char* w : {"replay", "obs", "shadowplay", "gameplay", "recording", "gravacao", "gravação"})
+    for (size_t at = n.find(w); at != std::string::npos; at = n.find(w, at + 1)) {
+      const size_t end = at + std::char_traits<char>::length(w);
+      if ((at == 0 || !letter(n[at - 1])) && (end >= n.size() || !letter(n[end]))) return true;
+    }
+  // a date and a time in digits: dddd?dd?dd ?dd?dd?dd (any separators, as recorders write them)
+  std::string d;
+  for (char c : n) d += (c >= '0' && c <= '9') ? 'd' : (c == '-' || c == '.' || c == '_' || c == ' ') ? '.' : 'x';
+  for (size_t at = 0; at + 19 <= d.size(); ++at) {
+    // dddd.dd.dd then up to three separators, then dd.dd.dd
+    if (d.compare(at, 10, "dddd.dd.dd") != 0) continue;
+    size_t k = at + 10, seps = 0;
+    while (k < d.size() && d[k] == '.' && seps < 3) { ++k; ++seps; }
+    if (seps >= 1 && d.compare(k, 8, "dd.dd.dd") == 0) return true;
+  }
+  return false;
+}
+
+inline bool looks_like_multitrack_recording(const std::vector<Track>& audios, const std::string& file_name = "") {
   int n = 0;
+  bool named = false;
+  std::string codec;
   for (const auto& t : audios) {
     if (t.external) continue;
     ++n;
     std::string lang = lower_ascii(t.lang);
     if (!lang.empty() && lang != "und" && lang != "unk" && lang != "mis" && lang != "zxx") return false;
-    std::string title = lower_ascii(t.title);
+    std::string title = lower_ascii(t.title + " " + t.name);
     for (const char* w : {"comment", "dub", "director", "descri", "karaoke", "instrumental", "original", "stereo", "5.1", "7.1"})
       if (title.find(w) != std::string::npos) return false;
+    // (1.5, 6/12; GitHub #25) a track named for a language, or for how it is heard, is a film's
+    for (const char* w : {"english", "ingles", "inglês", "portugu", "brasil", "brazil", "español", "espanol", "spanish", "castellano",
+                          "latino", "français", "francais", "french", "deutsch", "german", "italiano", "italian", "japanese",
+                          "japonês", "japones", "russian", "korean", "chinese", "mandarin", "legendado", "nacional"})
+      if (title.find(w) != std::string::npos) return false;
+    if (t.channels > 2) return false;  // (a surround mix: a film's)
+    if (n == 1) codec = t.codec;
+    else if (t.codec != codec) return false;  // (a recorder writes them all alike)
+    // (never "music" or "track": a film's "Music & Effects", a muxer's "Track 2")
+    for (const char* w : {"mic", "desktop", "discord", "voice", "voz", "game", "jogo", "chat", "system", "sistema", "spotify",
+                          "áudio do", "audio do"})
+      if (title.find(w) != std::string::npos) named = true;
   }
-  return n >= 2;
+  return n >= 2 && (named || recording_file_name(file_name));
 }
 
 // Only rebuild/reselect here. The exact seek must be a separate operation AFTER

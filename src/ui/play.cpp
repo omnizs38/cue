@@ -1,4 +1,5 @@
 #include "play.h"
+#include "../core/sub_account.h"
 #include "../core/version.h"
 
 #include <algorithm>
@@ -18,6 +19,43 @@
 namespace {
 constexpr int kDockH = 38;         // art px
 constexpr int kRowH = 13;          // Omni row-sheet
+
+// (1.5, 5/12) words in lines no wider than max_w art px (at scale 1): broken at spaces, or between
+// characters where a word alone is wider (Japanese and Chinese have no spaces)
+// (1.5, 7/12) where "volume equilibrado" acts: each place's word and what it does (EvenWhere's order)
+static const str::Id kEvenWhereNames[kEvenWhereCount] = {str::even_smart, str::even_both, str::even_films, str::even_music};
+static const str::Id kEvenWhereNotes[kEvenWhereCount] = {str::even_note_smart, str::even_note_both, str::even_note_films, str::even_note_music};
+// beside the switch, the same in a word ("tudo", "filmes", "músicas"): a value is short, the page says it whole
+static const str::Id kEvenWhereShort[kEvenWhereCount] = {str::even_smart, str::even_both_short, str::even_films_short, str::even_music_short};
+
+static std::vector<std::string> wrap_words(const std::string& t, int max_w) {
+  std::vector<std::string> lines;
+  std::string line;
+  size_t i = 0;
+  while (i < t.size()) {
+    size_t j = t.find(' ', i);
+    if (j == std::string::npos) j = t.size();
+    const std::string word = t.substr(i, j - i);
+    const std::string joined = line.empty() ? word : line + " " + word;
+    if (text_w(joined, 1) <= max_w) line = joined;
+    else if (!line.empty() && text_w(word, 1) <= max_w) { lines.push_back(line); line = word; }
+    else {  // (a word wider than the line: its characters, as many as fit)
+      std::string rest = line.empty() ? word : line + " " + word;
+      line.clear();
+      size_t k = 0;
+      while (k < rest.size()) {
+        const size_t from = k;
+        next_cp(rest, k);
+        const std::string ch = rest.substr(from, k - from);
+        if (!line.empty() && text_w(line + ch, 1) > max_w) { lines.push_back(line); line.clear(); if (ch == " ") continue; }
+        line += ch;
+      }
+    }
+    i = j + 1;
+  }
+  if (!line.empty() || lines.empty()) lines.push_back(line);
+  return lines;
+}
 constexpr int kMargin = 14;        // art px from the window edge
 // The control bar's rhythm, centre to centre (art px): inside a group, and between groups.
 constexpr double kDockBeat = 22;
@@ -30,6 +68,13 @@ constexpr int kFilmDockH = 41, kFilmTimelineY = 31;  // (16/11: 3 px of art clos
 constexpr double kFilmFloor = 0.07, kTransportBeat = 27;
 // a transport glyph's cell (screen px): k art px, on whole pixels
 inline double transport_cell(double s, double k) { return std::max(s, std::round(s * k)); }
+// (1.5, 10/12) the film's mini player's -15/+15 and previous/next: 1.2, never as large as play's
+// 1.4 on a whole pixel (at 3 both came out 4, and play lost its place as the largest): there, the
+// other icons' cell, as at 2 (2 and 3)
+inline double mini_skip_cell(double s) {
+  const double t = transport_cell(s, 1.2), p = transport_cell(s, 1.4);
+  return t >= p && p > s && s == std::floor(s) ? s : t;
+}
 // (approved 16/11 13:07; the volume keeps its own colours) On the film's bar the playback and the times are always white;
 // the rest (volume, speed, the right-hand buttons) rests grey and turns white under the pointer
 // (the same 110 ms fade), in both styles. Without the background the rest grey is lighter (150),
@@ -51,7 +96,11 @@ constexpr Rgb kFreeDim{150, 150, 150};
 std::string queue_badge_text(size_t n) { return n > 99 ? "99+" : std::to_string(n); }
 // where a chapter begins, as a list writes it: "6:10", "1:12:30" (no leading zero)
 std::string chapter_clock(double t) {
-  const long long v = (long long)std::clamp(std::isfinite(t) ? t : 0.0, 0.0, 1e9);
+  // (1.5, 11/12) the engine moves a Matroska file's chapters by its first frame's delay (a chapter
+  // at 4 s came as 3.979 s in the author's test file, 0.021 s early) and the list said 0:03 for a
+  // chapter a click takes to the frame at 0:04, where the bar says 00:04. A chapter less than a
+  // tenth of a second before a whole second is that second
+  const long long v = (long long)std::floor(std::clamp(std::isfinite(t) ? t : 0.0, 0.0, 1e9) + 0.1);
   char b[32];
   if (v >= 3600) std::snprintf(b, sizeof b, "%lld:%02lld:%02lld", v / 3600, v / 60 % 60, v % 60);
   else std::snprintf(b, sizeof b, "%lld:%02lld", v / 60, v % 60);
@@ -69,6 +118,9 @@ constexpr int kSettingsSide = 196;
 constexpr double kHintsEnter = 0.14;
 // music's bar along the window's foot (the timeline over the buttons), and the card's inset
 constexpr int kMusicDockH = 48, kCardInset = 4;  // art px
+// the song's mini player: the timeline to the playback row's middle, the words' foot to the
+// timeline, and half the play button's glyph (art px)
+constexpr double kCardWordsAir = 12;  // (1.5, 10/12) art px: the song's mini player's words over its playback's box, at the least
 // Up next in roomy windows (from this width, art px): this wide, kept this far below the top.
 constexpr int kQueueRoomyW = 760, kQueueRoomyPanelW = 320, kQueueTop = 34;
 const std::vector<int> kDockProfile = {3, 2, 1};
@@ -184,11 +236,16 @@ void PlayView::resize(int w, int h, double s) {
   if (first) { style_mix_ = in.controls_free ? 1 : 0; style_motion_.snap(style_mix_); }
   int ow = w_, oh = h_;
   const double old_s = s_;
+  if (w != ow || h != oh || s != old_s) panel_hold_x_ = panel_hold_y_ = -1;  // (a new size: the menu finds its place again)
   style_y_ = -1;cc_drag_=false;
   panel_fit_ = 0;  // (decided again for the new size)
   w_ = w; h_ = h; s_ = std::max(1.0, s);
   in.w = w; in.h = h; in.s = s_;
+  const int folds_before = (compact_ ? 1000 : 0) + fold_left_ * 100 + fold_right_ * 10 + (fold_steps_ ? 1 : 0);
   layout_dock();
+  // (1.5, 9/12) "..." open while the bar folds or unfolds: its rows again, with the buttons the bar
+  // just put into it or took back (they appeared only when it was opened again)
+  if (panel_ == Panel::More && !first && folds_before != (compact_ ? 1000 : 0) + fold_left_ * 100 + fold_right_ * 10 + (fold_steps_ ? 1 : 0)) build_rows();
   double x, y;
   place_target(x, y);
   if (!first && w == ow && h == oh) {
@@ -510,11 +567,11 @@ void PlayView::layout_dock() {
     // · next 49 apart, next's middle 61 from the window's edge. 16 px of slack, so a window
     // dragged at that width does not flicker between the two
     {
-      const double tts = std::round(s_ * 3) / 2;  // (the title's size: one and a half, render_music)
+      const double tts = px_round(s_ * 1.5);  // (the title's size: one and a half, render_music)
       auto art_w = [&](const std::string& t, double sc) { return t.empty() ? 0.0 : std::ceil(text_w(t, sc) / s_); };
       const std::string& who = !in.music_by.empty() ? in.music_by : in.music_artist;
       layout_strip_words_ = in.music_title + "\n" + who;
-      const double words_w = std::clamp(std::max(art_w(in.music_title, tts), art_w(who, std::max(s_, std::floor(s_ * 2.5) / 2))), 60.0, words_max);
+      const double words_w = std::clamp(std::max(art_w(in.music_title, tts), art_w(who, std::max(s_, px_floor(s_ * 1.25)))), 60.0, words_max);
       const double tw = art_w(in.dur >= 3600 ? "0:00:00" : "00:00", tts);
       const double x0 = colx + words_w + kStripWordsGap;  // the time played starts here
       const double need = 2 * tw + kStripLineIn + 120 + kStripLineOut + kStripToPrev + 2 * kStripBeat + kStripNextEdge;
@@ -552,36 +609,46 @@ void PlayView::layout_dock() {
     card_words_y_ = card_words_h_ = 0;
     DW = side;
   } else if (card_) {
-    // The card, in art px: the cover a square low on the left (three quarters of the height, the
-    // same air under it and beside it), and beside it one centred column: the title, the artist
-    // and the album's list at the top; the playback in the middle, the timeline with the time
-    // under it, the volume and "..." at its foot, level with the cover's bottom edge.
-    // (the cover starts under the window's top strip, where the back arrow and the window's
-    // buttons are, never against them)
+    // The song's mini player (the card), in art px: the cover a square low on the left, under the
+    // window's top strip (the back arrow and the window's buttons), and beside it one block centred
+    // on the cover's height, on one axis: the title, the artist and the album's list; previous ·
+    // play · next; the timeline with the time at its end; the volume and "..." on the column's ends
+    // (1.5, 9/12, Biel's B: the words held to the cover's top and the controls to its foot left a
+    // gap of whatever was over between them; 10/12: the controls back as 1.4.2 had them, under the
+    // words). The same air everywhere: left of the cover, under it, between it and the words and
+    // right of them
     const double pad = std::max(10.0, H * 0.075), top = kStrip + 4;
     const double side = std::max(40.0, std::min({H * 0.75, H - pad - top, W * 0.40}));
     const double cy = H - pad - side;
-    const double gap = std::max(16.0, side * 0.15), right = std::max(pad, side * 0.15);
-    const double bx = pad + side + gap, bw = std::max(100.0, W - bx - right);
     card_cover_ = {(int)std::lround(pad * s_), (int)std::lround(cy * s_), (int)std::lround(side * s_), (int)std::lround(side * s_)};
-    card_col_ = {(int)std::lround(bx * s_), (int)std::lround(cy * s_), (int)std::lround(bw * s_), (int)std::lround(side * s_)};
-    // two groups, on the cover's own edges: the words from its top, the controls down to its
-    // foot (the volume and "..." level with its bottom edge, the timeline and the playback above
-    // them on one even step)
+    // (in whole px from the cover's own: the same air on both sides of the words, not 1 or 2 px
+    // apart by rounding each edge on its own)
+    const int air = card_cover_.x, col_x = card_cover_.r() + air;
+    card_col_ = {col_x, card_cover_.y, std::max((int)std::lround(100 * s_), w_ - air - col_x), card_cover_.h};
+    const double bx = card_col_.x / (double)s_, bw = card_col_.w / (double)s_;
+    // (1.5, Biel 10/12: "gosto muito dos ícones da 1.4.2 e da posição dos elementos, porém o nome
+    // da música e artista prefiro a atual") the controls as 1.4.2 drew them, on one even step: the
+    // playback, the timeline, the volume and "..." level with the cover's foot (as 1.4.2); the
+    // words centred in the room over them, from the cover's top to kCardWordsAir over the
+    // playback: the same air over and under them, two groups apart (as B had them)
     const double step = std::clamp(side * 0.17, 22.0, 34.0);
-    const double yb = cy + side - 5;
-    const double yl = yb - step, yt = yl - step;
+    const double below = 2 * step + 5;                            // down to the volume's foot
+    const double yt = cy + side - below;  // (the words shrink to the room over it: render_music)
+    const double yl = yt + step, yb = yl + step;
     card_dock_x_ = bx - kCardInset; card_dock_y_ = yt - 10;
-    // the album's list open: it takes the column down to the timeline, which comes up to the
-    // foot's row, and the playback steps into that row, between the volume and "..."
+    // the album's list open: it takes the column down to the timeline, which comes down to the
+    // foot's row, and the playback steps into that row, between the volume and "..." (1.4.2)
     const bool list = panel_ == Panel::Queue;
     const double ll = list ? yb - 18 : yl;
-    card_rows_[0] = 10 + ((list ? yb : yt) - yt); card_rows_[1] = 10 + (ll - yt); card_rows_[2] = 10 + (yb - yt);
+    card_rows_[0] = 10 + (list ? yb - yt : 0); card_rows_[1] = 10 + (ll - yt); card_rows_[2] = 10 + (yb - yt);
     card_list_bottom_ = (int)std::lround((ll - 10) * s_);
-    dh_ = (int)std::lround((yb - yt + 15) * s_);  // (to the cover's foot)
-    // the words: from the cover's top edge, as far as the playback leaves them
-    card_words_y_ = (int)std::lround((cy - 1) * s_);
-    card_words_h_ = (int)std::lround(std::max(20.0, yt - 18 - (cy - 1)) * s_);
+    dh_ = (int)std::lround((yb - yt + 15) * s_);
+    // the words: centred in the room from the cover's top to kCardWordsAir over the playback's
+    // box (render_overlays), which is the most they may take
+    card_words_foot_ = yt - 10 - kCardWordsAir;
+    card_words_y_ = (int)std::lround(cy * s_);
+    card_words_h_ = (int)std::lround(std::max(20.0, card_words_foot_ - cy) * s_);
+    layout_card_words_ = card_words_px_; layout_card_cap_ = card_cap_px_;
     DW = bw + 2 * kCardInset;
   } else { card_cover_ = card_col_ = {}; }
   if (!(card_ && cmode_ == 5)) fila_ = {};
@@ -688,7 +755,7 @@ void PlayView::layout_dock() {
       add(B_PREV, 0, pc - b - 14, r0 - 14, 28, 28);
       add(B_PLAY, 0, pc - 16, r0 - 14, 32, 28);
       add(B_NEXT, 0, pc + b - 14, r0 - 14, 28, 28);
-      const double tw = std::ceil(text_w(hours ? "0:00:00" : "00:00", std::round(s_ * 3) / 2) / s_);
+      const double tw = std::ceil(text_w(hours ? "0:00:00" : "00:00", px_round(s_ * 1.5)) / s_);
       strip_t1_ = pc - b - kStripToPrev;  // the length's right end
       const double lx = tw + kStripLineIn, lw = std::max(0.0, strip_t1_ - tw - kStripLineOut - lx);
       tl_ = {(int)std::lround(lx * s_), (int)std::lround(r0 * s_), (int)std::lround(lw * s_), (int)s_};
@@ -736,7 +803,9 @@ void PlayView::layout_dock() {
     layout_audio_count_ = in.audios.size();
     dur_shown_ = false;
   } else if (card_) {
-    // the card's column (see above): the playback, a little wider apart, the play button larger
+    // the card's column (see above): the playback, a little wider apart, the play button larger;
+    // under it the timeline with the time where it ends; under that the volume and "..." on the
+    // column's two ends (1.5, Biel 10/12: the buttons as in 1.4.2, their sizes and places)
     const double I = kCardInset, b = 30;
     const double r0 = card_rows_[0], r1 = card_rows_[1], r2 = card_rows_[2];  // the rows' middles
     add(B_PREV, 1, -b - 8, r0 - 8, 16, 16);
@@ -852,6 +921,9 @@ void PlayView::layout_dock() {
     for (auto& sl : slots_) { sl.rel.snap(sl.rel.target); sl.wid.snap(sl.wid.target); sl.ys.snap(sl.ys.target); sl.vis.v = sl.vis.target; }
   // a menu whose button just left the bar re-anchors on "...", where the button went
   if (panel_btn_ >= 0 && panel_btn_ < B_COUNT && panel_btn_ != B_NONE && !in_bar(panel_btn_) && panel_ != Panel::None) panel_btn_ = B_MORE;
+  // (1.5, 9/12) and back over its own button when that returns to the bar (the window made wider,
+  // or shorter: a smaller bar has room again); it stayed on "...", 12 to 24 px off its button
+  if (panel_ != Panel::None && panel_btn_ == B_MORE && panel_own_btn_ > B_NONE && panel_own_btn_ < B_COUNT && panel_own_btn_ != B_MORE && in_bar(panel_own_btn_)) panel_btn_ = panel_own_btn_;
   if (focus_ != B_NONE && focus_ < B_COUNT && !in_bar(focus_)) focus_ = B_NONE;
   if (hover_ != B_NONE && hover_ < B_COUNT && !in_bar(hover_)) hover_ = B_NONE;
   if (vol_drag_ && !in_bar(B_VOLBAR)) vol_drag_ = false;
@@ -1091,7 +1163,7 @@ void PlayView::render_dock() {
     double cell = std::string_view(name).starts_with("cue:") ? s / 2 : s;
     if (card_ && cmode_ == 2 && (id == B_PREV || id == B_NEXT)) cell *= micro_k_;  // (Micro: large)
     // (16/11: on the bar the transport is the size of the other icons again; the mini player keeps it larger)
-    if (film_mini && (id == B_REW || id == B_FWD || id == B_PREV || id == B_NEXT)) cell = transport_cell(s, 1.2);
+    if (film_mini && (id == B_REW || id == B_FWD || id == B_PREV || id == B_NEXT)) cell = mini_skip_cell(s);
     int x = style_animating_ ? (int)std::lround(r.x + (r.w - b->w * cell) / 2) : (int)((r.x + (r.w - b->w * cell) / 2) / s) * s, y = (r.y + (r.h - b->h * cell) / 2) / s * s;
     lean(id, x, y);
     // hovered glyphs warm toward the film's colour, at rest they stay neutral
@@ -1206,9 +1278,32 @@ void PlayView::render_dock() {
     lean(B_PLAY, x, y);
     draw_playpause(c, x, y, play_cell, morph_.x, mix(p.fg, p.pixel, h), 1.0);
   }
-  icon(B_CC, "cc", sw_ink(SF_CC, acc), true);  // an active state takes the accent (on its motion)
+  if (sync_signal_on(last_now_) && rect_of(B_CC).w > 0 && al(B_CC) > 0) {
+    // (1.5, Biel 3/12: it used to show only in the menu, 24/11; now, past 2 s of listening with the
+    // menu closed) the menu's light runs through the CC button, column by column of its pixels
+    const BitmapDef* b = bmp("cc");
+    const Rect r = rect_of(B_CC);
+    bg(B_CC, hv(B_CC));
+    int x = (int)((r.x + (r.w - b->w * s) / 2) / s) * s, y = (r.y + (r.h - b->h * s) / 2) / s * s;
+    lean(B_CC, x, y);
+    const double u = std::fmod(std::max(0.0, last_now_ - in.sub_sync_since), kShimmer) / kShimmer * 1.8 - 0.4;
+    const Rgb rest = sw_ink(SF_CC, acc);
+    const Rect was = c.clip;
+    const bool was_clipped = c.clipped;
+    for (int col = 0; col < b->w; ++col) {
+      const double d = reduce_motion() ? 0.0 : ((col + 0.5) / b->w - u) / 0.22;  // (still: lit all over, without moving)
+      // one column of the icon's pixels at a time (within any clip the canvas already had)
+      int x0 = x + (int)std::lround(col * s), x1 = x + (int)std::lround((col + 1) * s), y0 = 0, y1 = c.h;
+      if (was_clipped) { x0 = std::max(x0, was.x); x1 = std::min(x1, was.r()); y0 = was.y; y1 = was.b(); }
+      if (x1 <= x0) continue;
+      c.set_clip({x0, y0, x1 - x0, y1 - y0});
+      c.bitmap(b, x, y, s, mix(mix(p.dim, rest, 0.5), mix(p.fg, state_ink(), 0.6), 0.25 + 0.75 * std::exp(-d * d)), al(B_CC));
+    }
+    if (was_clipped) c.set_clip(was); else c.reset_clip();
+  } else
+    icon(B_CC, "cc", sw_ink(SF_CC, acc), true);  // an active state takes the accent (on its motion)
   // (24/11: the automatic sync at work shows only in the menu, Biel: a button lighting up by itself
-  // on the bar would puzzle more than help)
+  // on the bar would puzzle more than help; 3/12: after 2 s of listening it does, see sync_signal_on)
   
   if (in.audios.size() > 1) icon(B_AUDIO, "k-audio");
   icon(B_FS, in.fullscreen ? "fs-exit" : "fs-enter");
@@ -1238,7 +1333,7 @@ void PlayView::render_dock() {
   if (card_ && cmode_ == 1) {}  // (the Compacto: no time, only the line)
   else if (card_ && cmode_ == 3) {  // the strip: neither; the wide strip, on each side of its timeline
     if (strip_line_) {  // (at the title's size, in its ink: Biel's drawing)
-      const double tts = std::round(s * 3) / 2;
+      const double tts = px_round(s * 1.5);
       const int tty = tl_.y - (int)std::lround(6 * tts);
       text(c, ts, 0, tty, tts, p.fg);
       text(c, ds, (int)std::lround(strip_t1_ * s) - text_w(ds, tts), tty, tts, p.fg);
@@ -1322,7 +1417,7 @@ void PlayView::render_dock() {
   // (29/11) the place the time over the line points at: a mark of one art px across the track,
   // an art px over and under it, under the time's own caret
   if (e > 0 && !scrubbing_ && hover_ == B_TIMELINE && mx_ >= 0 && tl_.w > 0) {
-    const int gx = std::clamp(mx_ - dock_rect().x - tl_.x, 0, tl_.w - (int)s) / (int)s * (int)s;
+    const int gx = std::clamp(mx_ - dock_rect().x - tl_.x, 0, tl_.w - (int)s) / div_px(s) * (int)s;
     c.fill(tl_.x + gx, ty0 - s, s, th + 2 * s, p.pixel, e);
   }
   int hs = (int)std::lround((3 + 2 * e) * s);
@@ -1404,7 +1499,7 @@ PlayView::SampleRequest PlayView::sample_request() const {
 
 bool PlayView::selectable(const Row& r) const {
   if (r.k == RK::Sample) return false;
-  if (r.k == RK::Credit) return r.id == R_LINKEDIN;  // the name: their profile
+  if (r.k == RK::Credit) return r.id == R_LINKEDIN || r.id == R_ONLINE_CREDIT || r.id == R_LOGIN_SIGNUP;  // the name: their profile, the service's site
   return r.k != RK::Hint && r.k != RK::Separator && r.k != RK::Brand && r.k != RK::Info && r.k != RK::Keys && r.k != RK::Preview;
 }
 
@@ -1463,6 +1558,12 @@ void PlayView::build_rows() {
     }
     Row* add = R(RK::Action, R_ADD_SUB, tr(str::cc_load));
     add->icon = "cue:open-file";
+    // (1.5) subtitles found online: one short row, its versions a page of their own
+    if (in.online_available) {
+      Row* o = R(RK::Submenu, R_ONLINE, tr(str::online_row));
+      o->icon = "globe";
+      if (in.online_auto) o->right = tr(str::online_auto_short);
+    }
     if (in.sid != 0) {
       R(RK::Separator, R_NONE);
       // every action row shares one icon column, so the labels line up
@@ -1595,6 +1696,43 @@ void PlayView::build_rows() {
     r->segs = {tr(str::style_set_default), tr(undo ? str::style_undo : str::style_restore)};
     r->seg = (in.style != in.default_style ? 1 : 0) | (undo || style_customized() ? 2 : 0);  // enabled bits
     (void)factory;
+  } else if (panel_ == Panel::Picture) {
+    // (1.5, 7/12) the film's picture, in the style panel's words: a header (back to "..."; its
+    // button, held, shows the film as the file is), three named groups of sliders, each with its
+    // pixel where the file's own picture is ("padrão" there), and the style panel's footer
+    const std::string dflt = tr(str::style_default_value);
+    auto signed_step = [](int v) { return v > 0 ? "+" + std::to_string(v) : std::to_string(v); };
+    const auto& p = in.picture;
+    auto slider = [&](RowId id, str::Id label, bool sign) {
+      const int w = pic_which(id), v = p.get(w);
+      Row* r = R(RK::Slider, id, tr(label));
+      r->value = pic_knob_[w].x;  // (the handle on its glide; the words say the step it goes to)
+      r->minv = PictureSteps::lowest(w); r->maxv = PictureSteps::highest(w); r->mark = 0;
+      r->right = v == 0 ? dflt : sign ? signed_step(v) : std::to_string(v);
+      return r;
+    };
+    R(RK::Header, R_BACK_MORE, tr(str::picture_title))->icon = "compare";
+    R(RK::Separator, R_NONE);
+    R(RK::Hint, R_NONE, tr(str::picture_group_light))->checked = true;
+    slider(R_PIC_BRIGHT, str::picture_bright, true);
+    slider(R_PIC_CONTRAST, str::picture_contrast, true);
+    R(RK::Separator, R_NONE);
+    R(RK::Hint, R_NONE, tr(str::picture_group_color))->checked = true;
+    slider(R_PIC_COLOR, str::picture_color, true);
+    R(RK::Separator, R_NONE);
+    R(RK::Hint, R_NONE, tr(str::picture_group_detail))->checked = true;
+    if (Row* d = slider(R_PIC_SHARP, str::picture_sharp, false); !in.picture_detail) {
+      d->enabled = false;  // (no graphics card: the slider rests and says why, as the style's outline does)
+      d->reason = tr(str::picture_detail_off);
+      d->right = "-";
+    }
+    R(RK::Separator, R_NONE);
+    // the footer, as the style's: this picture as every film's start (left), and the one way back
+    // (right): the default, then the file's own; "desfazer" right after
+    Row* links = R(RK::Links, R_PIC_LINKS);
+    const bool undo = pic_undo_ok_ && p == pic_undo_target_;
+    links->segs = {tr(str::style_set_default), tr(undo ? str::style_undo : str::style_restore)};
+    links->seg = (p != in.picture_default ? 1 : 0) | (undo || !p.plain() || p != in.picture_default ? 2 : 0);
   } else if (panel_ == Panel::Audio) {
     for (auto& t : in.audios) {
       Row* r = R(RK::Option, R_AUDIO_TRACK, track_label(t, in.audios));
@@ -1609,6 +1747,87 @@ void PlayView::build_rows() {
     if (in.amix) mix->right = i18n::format(str::audio_mix_count, {{"n", std::to_string(in.amix_ids.size())}, {"total", std::to_string(in.audios.size())}});
     // an audio file of its own (a dub in a separate file), as subtitles have theirs
     if (!in.audio_only) R(RK::Action, R_ADD_AUDIO, tr(str::audio_load))->icon = "k-audio";
+    // ((1.5) "volume equilibrado" lives in Settings: this menu shows only for a film with several
+    // sounds, and most have one; Biel, 30/11)
+  } else if (panel_ == Panel::Online) {
+    // (1.5) the versions found: where each came from and how it looks ("WEB · 1080p"), and a word only
+    // where it matters (the author's choice, 30/11: "fonte + etiqueta")
+    R(RK::Header, R_BACK_CC, tr(str::online_row));
+    Row* a = R(RK::Toggle, R_ONLINE_AUTO, tr(str::online_auto));
+    a->checked = in.online_auto;
+    R(RK::Separator, R_NONE);
+    using OS = PlayInput::OnlineState;
+    if (in.online_state == OS::Searching) R(RK::Hint, R_ONLINE_LOOKING, tr(str::online_searching));
+    for (size_t i = 0; i < in.online.size(); ++i) {
+      Row* r = R(RK::Option, R_ONLINE_PICK, online_label(i));
+      r->track = (int64_t)i;
+      r->checked = in.online[i].chosen;
+      r->right = online_word(i);
+    }
+    if (in.online.empty() && in.online_state != OS::Searching && in.online_state != OS::Idle)
+      R(RK::Hint, R_NONE, tr(in.online_state == OS::Limit     ? str::online_limit
+                             : in.online_state == OS::Offline ? str::online_offline
+                             : in.online_state == OS::Busy    ? str::online_busy
+                                                              : str::online_none));
+    R(RK::Separator, R_NONE);
+    Row* again = R(RK::Action, R_ONLINE_AGAIN, tr(str::online_again));
+    again->icon = "search-again";
+    again->enabled = in.online_state != OS::Searching;
+    // (1.5) the person's own account: signed in, its name and "sair"; otherwise "entrar com sua conta",
+    // always there (the author, 2/12: it was found only once the day's downloads were gone; the
+    // service's terms ask for the login to be optional, not hidden), with the day's limit above it
+    // once reached
+    if (!in.account_name.empty()) {
+      // (Biel, 5/12: "não precisa estar escrito conta: biel") the person's mark and their name, as
+      // the account page's own field had it, and "sair" at the end
+      // (6/12: "o sair fosse um ícone de porta de saída") the door at the end, no word
+      Row* ac = R(RK::Option, R_ACCOUNT_OUT, in.account_name);
+      ac->icon = "user";
+    } else {
+      if (in.online_limit && !in.online.empty()) R(RK::Hint, R_NONE, tr(str::online_limit));  // (an empty list says it above)
+      R(RK::Submenu, R_ACCOUNT_OPEN, tr(str::account_enter));
+    }
+    // (1.5) where the subtitles come from, where they are chosen: the service's terms for apps (their
+    // e-mail, 1/12) ask for "Subtitles provided by OpenSubtitles.com", the name a link to its site
+    R(RK::Credit, R_ONLINE_CREDIT, "OpenSubtitles.com");
+  } else if (panel_ == Panel::Account) {
+    // (1.5) the account's page: the name, the password (its row holds no character of it: only how
+    // many, drawn as dots), what the last try said, "entrar", and a link to make an account
+    using AS = PlayInput::AccountState;
+    R(RK::Header, R_BACK_ONLINE, tr(str::account_title));
+    // (Biel, 5/12) signing in: the two fields stay as they were sent, greyed and locked, the
+    // "entrando…" under them, until the answer; refused, the password empties for a new try
+    const bool sending = in.account_state == AS::Working;
+    if (!sending) sending_dots_ = 0;
+    Row* nm = R(RK::Field, R_LOGIN_NAME, login_name_);
+    nm->icon = "user";  // (Biel, 2/12: an icon beside each field, as the menus' other rows)
+    nm->right = tr(str::account_name);
+    nm->checked = login_focus_ == 0 && !sending;
+    nm->enabled = !sending;
+    Row* pw = R(RK::Field, R_LOGIN_PASS, std::string());
+    pw->icon = "lock";
+    pw->right = tr(str::account_password);
+    pw->track = sending ? sending_dots_ : password_length();
+    pw->checked = login_focus_ == 1 && !sending;
+    pw->enabled = !sending;
+    // (Biel, 6/12: "o caps lock não dá pra ficar no campo da senha? só um ícone") Caps Lock is a mark
+    // inside the password's field now (see the Field's drawing), no row of its own
+    // what the last try said: one line under the fields that wraps in the page's width (Biel, 5/12:
+    // "os textos estão expandindo a interface"); an e-mail typed as the name is said while typing,
+    // before it is sent (the service takes only the username: it answers 400 to an e-mail)
+    if (in.account_state == AS::Refused) R(RK::Hint, R_LOGIN_MSG, tr(str::account_refused));
+    else if (in.account_state == AS::Offline) R(RK::Hint, R_LOGIN_MSG, tr(str::online_offline));
+    else if (in.account_state == AS::Busy) R(RK::Hint, R_LOGIN_MSG, tr(str::online_busy));
+    else if (in.account_state == AS::Email || (in.account_state == AS::Idle && login_name_.find('@') != std::string::npos))
+      R(RK::Hint, R_LOGIN_MSG, tr(str::account_email));
+    else if (in.account_state == AS::Wait)
+      R(RK::Hint, R_LOGIN_MSG, i18n::format(str::account_wait, {{"s", std::to_string(std::max(1, in.account_wait_s))}}));
+    R(RK::Separator, R_NONE);
+    // (Biel, 5/12: "a animação do entrando está bugada") "entrando…" takes the button's place, its
+    // light running through it: no row comes and goes, the page keeps its height while it waits
+    Row* go = R(RK::Action, R_LOGIN_GO, tr(sending ? str::account_working : str::account_go));
+    go->enabled = !login_name_.empty() && !login_pass_.empty() && in.account_state != AS::Working && in.account_state != AS::Wait;
+    R(RK::Credit, R_LOGIN_SIGNUP, tr(str::account_signup));
   } else if (panel_ == Panel::AudioMix) {
     R(RK::Header, R_BACK_AUDIO, tr(str::audio_mix_some));
     auto on = [&](int64_t id) {
@@ -1674,6 +1893,13 @@ void PlayView::build_rows() {
     if (in.update_ready && !in.update_label.empty()) R(RK::Action, R_UPDATE, in.update_label)->icon = "cue:open-file";
     // a film with chapters: their list, first of the places to go (only when there are some)
     if (chapters_shown(in.chapters)) R(RK::Submenu, R_CHAPTERS, tr(str::more_chapters))->icon = "chapters";
+    // (1.5) the film's picture: its light, contrast, colour and detail; "ajustada" while it is not
+    // as the file is
+    if (!in.audio_only) {
+      Row* pic = R(RK::Submenu, R_PICTURE, tr(str::picture_title));
+      pic->icon = "picture";
+      if (in.picture != PlayInput::Picture{}) pic->right = tr(str::picture_adjusted);
+    }
     if (in.remote_available) R(RK::Submenu, R_REMOTE, tr(str::remote_title))->icon = "phone";
     R(RK::Submenu, R_SETTINGS, tr(str::settings_title))->icon = "gear";
   } else if (panel_ == Panel::Settings && anchored_) {
@@ -1727,6 +1953,8 @@ void PlayView::build_rows() {
       // an audiobook's chapters, as a film's (the same choice for both)
       Row* ch = R(RK::Toggle, R_CHAPTERS_ON, tr(str::more_chapters));
       ch->checked = in.chapters_on; ch->icon = "chapters";
+      // (1.5, 7/12) "volume equilibrado" here too: music can be one of its places now
+      even_row(R(RK::Toggle, R_EVEN_VOLUME, tr(str::audio_even_volume)));
       R(RK::Separator, R_NONE);
     }
     // (music: its room's light is part of the look, always on but for the cover alone: no switch)
@@ -1746,9 +1974,13 @@ void PlayView::build_rows() {
       // kept for every film; it acts only where the film's rhythm and the screen's differ
       Row* sm = R(RK::Toggle, R_SMOOTH, tr(str::more_smooth_motion));
       sm->checked = in.smooth_motion; sm->icon = "smooth";
+      // (1.5) films' loud sounds held down: here, where every film reaches it (the audio button
+      // shows only for a film with several sounds; Biel, 30/11)
+      even_row(R(RK::Toggle, R_EVEN_VOLUME, tr(str::audio_even_volume)));
       // a film's chapters: the timeline's breaks, their list in "..." and Page Up / Page Down
       Row* ch = R(RK::Toggle, R_CHAPTERS_ON, tr(str::more_chapters));
       ch->checked = in.chapters_on; ch->icon = "chapters";
+      // ("auto-play" lives in the queue now, with what comes next; Biel, 1/12)
     }
     if (!music) R(RK::Separator, R_NONE);
     if (settings_fold_) {
@@ -1793,6 +2025,7 @@ void PlayView::build_rows() {
     // kept for every film; it acts only where the film's rhythm and the screen's differ
     Row* sm = R(RK::Toggle, R_SMOOTH, tr(str::more_smooth_motion));
     sm->checked = in.smooth_motion; sm->icon = "smooth";
+    even_row(R(RK::Toggle, R_EVEN_VOLUME, tr(str::audio_even_volume)));
     // a film's chapters: the timeline's breaks, their list in "..." and Page Up / Page Down
     Row* ch = R(RK::Toggle, R_CHAPTERS_ON, tr(str::more_chapters));
     ch->checked = in.chapters_on; ch->icon = "chapters";
@@ -1825,6 +2058,7 @@ void PlayView::build_rows() {
     if (!tilt->enabled) tilt->reason = tr(str::reason_no_cover);
     Row* ch = R(RK::Toggle, R_CHAPTERS_ON, tr(str::more_chapters));
     ch->checked = in.chapters_on; ch->icon = "chapters";
+    even_row(R(RK::Toggle, R_EVEN_VOLUME, tr(str::audio_even_volume)));  // (1.5, 7/12: music can be one of its places)
   } else if (panel_ == Panel::Interface) {
     // a page of Settings, and like it: its picture on top (or beside), each group named with its
     // icon; the page is "interface", so its first group is the size
@@ -1842,6 +2076,23 @@ void PlayView::build_rows() {
     }
   } else if (panel_ == Panel::Queue) {
     queue_view_.sync(in.queue,in.queue_revision);
+    queue_view_.set_next(in.queue_next_id);
+    queue_view_.set_autoplay(!in.audio_only, in.auto_next, state_ink());  // (1.5) a film's next by itself, or not
+  } else if (panel_ == Panel::EvenVol) {
+    // (1.5, 7/12) where "volume equilibrado" acts: a page of its own, as the language's. Its four
+    // places, "smart" first (what it always did: "padrão" beside it), and under them, in the
+    // footnote's grey, what the chosen one does
+    R(RK::Header, R_BACK_EVEN, tr(str::audio_even_volume));
+    R(RK::Separator, R_NONE);
+    R(RK::Hint, R_NONE, tr(str::even_where))->checked = true;
+    for (int k = 0; k < kEvenWhereCount; ++k) {
+      Row* o = R(RK::Option, R_EVEN_WHERE, tr(kEvenWhereNames[k]));
+      o->opt = k;
+      o->checked = (int)even_where_of(in.even_where) == k;
+      if (k == 0) o->right = tr(str::style_default_value);
+    }
+    R(RK::Separator, R_NONE);
+    R(RK::Hint, R_EVEN_NOTE, tr(kEvenWhereNotes[(int)even_where_of(in.even_where)]));
   } else if (panel_ == Panel::Language) {
     // each language is written in itself, so a wrong pick is easy to undo
     R(RK::Header, lang_from_settings_ ? R_BACK_SETTINGS : R_BACK_MORE, tr(str::language_title));
@@ -1864,6 +2115,8 @@ void PlayView::build_rows() {
     Row* ct = R(RK::Contacts, R_CONTACTS, tr(str::about_contact));
     ct->segs = {"linkedin", tr(str::about_code), tr(str::about_email)};
     ct->icon = "about:mail";
+    // (1.5, Biel 13/12) a coffee for the one who made it: Buy Me a Coffee's page, in the browser
+    R(RK::Action, R_DONATE, tr(str::about_donate))->icon = "coffee";
     R(RK::Submenu, R_LICENSES, tr(str::about_licenses));
     R(RK::Submenu, R_KEYS, tr(str::keys_title))->right = "?";  // the sheet, and the key that opens it
     if (!in.update_label.empty()) {  // (it acts here: no other screen)
@@ -1902,6 +2155,18 @@ void PlayView::build_rows() {
     R(RK::Action, R_CLOSE, tr(in.audio_only ? str::more_close_audio : str::more_close_video))->icon = "cue:close-video";
   } else if (panel_ == Panel::Keys) {
     build_keys();
+  } else if (panel_ == Panel::FileInfo && !in.file_card.name.empty()) {
+    // (1.5, 8/12) the card: the name, its words at a glance, a line each for the picture, the
+    // sound, the file and its length (media_info_card)
+    R(RK::CloseHeader, R_DISMISS, tr(str::info_title));
+    R(RK::Info, R_NONE, in.file_card.name)->checked = true;  // (the name spans the row)
+    if (!in.file_card.badges.empty()) R(RK::Badges, R_NONE, "")->segs = in.file_card.badges;
+    R(RK::Separator, R_NONE, "");
+    for (const FileCard::Line& l : in.file_card.lines) {
+      Row* f = R(RK::Info, R_NONE, l.label);
+      f->right = l.value;
+      f->tag = l.icon ? l.icon : "";  // (its sign, before the label: kept out of `icon`, which moves every menu's text)
+    }
   } else if (panel_ == Panel::FileInfo) {
     R(RK::CloseHeader, R_DISMISS, tr(str::info_title));
     if (in.file_info.empty()) R(RK::Info, R_NONE, tr(str::info_loading));
@@ -1915,6 +2180,7 @@ void PlayView::build_rows() {
 
 // The label column fits the longest slider name, so no label ever touches its track.
 bool PlayView::icon_grid() const {
+  if (panel_ == Panel::Account) return true;  // (1.5) the fields on the menus' text column, as the online page's rows
   for (auto& r : rows_) if (r.icon) return true;
   return false;
 }
@@ -1924,7 +2190,7 @@ int PlayView::slider_value_w() const {
   int w = 18;
   for (auto& r : rows_) if (r.k == RK::Slider) w = std::max(w, text_w(r.right, 1));
   // the style's column always holds its "default": moving every slider off it never widens the tracks
-  if (panel_ == Panel::Style) w = std::max(w, text_w(tr(str::style_default_value), 1));
+  if (panel_ == Panel::Style || panel_ == Panel::Picture) w = std::max(w, text_w(tr(str::style_default_value), 1));
   return w + 12;
 }
 
@@ -1949,12 +2215,24 @@ int PlayView::seg_need(const Row& r) const {  // five sizes: tighter cells; an i
   return sw;
 }
 
+int PlayView::toggle_base_w(const Row& r) const {
+  return (icon_grid() ? 23 : 8) + text_w(r.label, 1) + 14 + kSwitchW + 6 + (r.reason.empty() ? 0 : text_w(r.reason, 1) + 6);
+}
+
+// (1.5, 7/12) a switch's word ("smart ›"): beside it when the panel, as wide as its other rows
+// make it, has room for it; else the arrow alone (the page still opens from it). The word never
+// widens a menu: the big ones share one width, and a long word ("inteligente") made them all wider
+bool PlayView::word_room(const Row& r) const {
+  if (r.tag.empty()) return false;
+  return toggle_base_w(r) + text_w(r.tag, 1) + kWordButton + 4 <= rows_w_;
+}
+
 int PlayView::rows_need_w() const {
   int W = 0;
   for (auto& r : rows_) {
     int need = 0;
     switch (r.k) {
-      case RK::Toggle: need = (icon_grid() ? 23 : 8) + text_w(r.label, 1) + 14 + kSwitchW + 6; break;  // an icon column moves the words in
+      case RK::Toggle: need = toggle_base_w(r) + (r.tag.empty() ? 0 : kArrowButton + 4); break;  // an icon column moves the words in (and a word with its arrow: 7/12)
       case RK::Tools: {
         int tw = 3;
         for (int id : tool_ids_) tw += (id == B_SPEED ? text_w(speed_plain(in.speed), 1) + 12 : 17) + 3;
@@ -1962,6 +2240,7 @@ int PlayView::rows_need_w() const {
         break;
       }
       case RK::Option: case RK::Action: case RK::Submenu: case RK::Hint: case RK::Header:
+        if (r.id == R_LOGIN_MSG || r.id == R_EVEN_NOTE) break;  // (it wraps in the page's width instead, 5/12)
         need = 26 + text_w(r.label, 1) + 10 + (r.right.empty() ? 0 : text_w(r.right, 1) + 10) + (r.k == RK::Submenu ? 12 : 0);
         // (the mini player's "...": its longest line ends as far from the edge as its icons start,
         // as the full player's menu ends with its arrows; 24/11, it had twice the air on the right)
@@ -1978,6 +2257,11 @@ int PlayView::rows_need_w() const {
       case RK::Picker: need = 4 + 17 + 6 + std::min(150, text_w(r.label, 1)) + 6 + 17 + 4; break;
       case RK::Profile: need = text_w(r.label, 1) + 24 + (r.icon ? 14 : 0) + (r.right.empty() ? 0 : key_cap_w(r.right) + 5); break;
       case RK::Contacts: { int ww = 23 + text_w(r.label, 1) + 14; for (auto& sg : r.segs) ww += text_w(sg, 1) + 10; need = ww + 4; break; }
+      case RK::Credit:
+        if (r.id == R_ONLINE_CREDIT) need = 26 + text_w(i18n::format(str::online_credit, {{"name", r.label}}), 1) + 10;
+        if (r.id == R_LOGIN_SIGNUP) need = 26 + text_w(r.label, 1) + 10;
+        break;
+      case RK::Field: need = 26 + std::max(text_w(r.right, 1), 96) + 10; break;  // (room for a name, and its placeholder)
       default: break;
     }
     W = std::max(W, need);
@@ -1990,7 +2274,7 @@ bool PlayView::big_panel(Panel p) const {
   switch (p) {
     // (the shortcut sheet, two columns wide, keeps its own size and its place clear of the bar)
     case Panel::Settings: case Panel::Language: case Panel::Interface: case Panel::VideoSet: case Panel::MusicSet: case Panel::About:
-    case Panel::CC: case Panel::Style: case Panel::Chapters: case Panel::FileInfo: break;
+    case Panel::CC: case Panel::Style: case Panel::Chapters: case Panel::FileInfo: case Panel::Picture: case Panel::EvenVol: break;
     case Panel::Queue: if (scene_list()) return false; break;
     default: return false;
   }
@@ -2102,7 +2386,8 @@ void PlayView::layout_rows() {
     queue_view_.layout(pw_,ph_,s);ph_=queue_view_.height();
     panel_dirty_=true;return;
   }
-  if(list_panel()) {layout_sub_list();return;}
+  if(panel_==Panel::Online)online_list_=true;
+  if(list_panel()&&layout_sub_list())return;
   about_compact_ = about_retry_ && panel_ == Panel::About;  // decided afresh at every layout
   // the inset is a nicety: a narrow window (portrait, long words) gets the full width back
   seg_inset_on_ = icon_grid();
@@ -2123,8 +2408,8 @@ void PlayView::layout_rows() {
     for (auto& r : rows_) if (r.k == RK::Profile) W = std::max(W, text_w(r.label, 1) + 24 + (r.icon ? 14 : 0) + (r.right.empty() ? 0 : key_cap_w(r.right) + 5));
   }
   if (panel_ == Panel::FileInfo) {
-    info_label_w_ = 68;
-    for (auto& r : rows_) if (r.k == RK::Info && !r.checked && !r.right.empty()) info_label_w_ = std::max(info_label_w_, text_w(r.label, 1) + 10);
+    info_label_w_ = in.file_card.name.empty() ? 68 : 56;  // (the card's labels are short words: a closer column)
+    for (auto& r : rows_) if (r.k == RK::Info && !r.checked && !r.right.empty()) info_label_w_ = std::max(info_label_w_, text_w(r.label, 1) + 10 + (r.tag.empty() ? 0 : kInfoSign));
   }
   if (panel_ == Panel::FileInfo && !big) W = std::max(150, std::min(264, (int)(w_ / s) - 16));
   if (panel_ == Panel::Keys) W = std::min(keys_cols_ * keys_col_w_ + (keys_cols_ - 1) * 10 + 4, std::max(120, (int)(w_ / s) - 8));
@@ -2142,10 +2427,17 @@ void PlayView::layout_rows() {
   // Settings in a window too short for its picture on top: the picture beside the rows, on the left
   const int side = pic_side() ? kSettingsSide : 0;
   if (panel_ == Panel::Settings) settings_w_ = W;
-  if (settings_page()) W = std::max(W, settings_w_);  // (Settings' width: the sheet keeps its size)
+  rows_w_ = settings_page() || panel_ == Panel::EvenVol ? std::max(W, settings_w_) : W;  // (a switch's word: word_room)
+  if (settings_page() || panel_ == Panel::EvenVol) W = std::max(W, settings_w_);  // (Settings' width: the sheet keeps its size; 7/12, its "volume equilibrado" page too)
   W += side;
   if (panel_ == Panel::Settings) settings_sheet_w_ = W;
   pw_ = W * s;
+  // (5/12) the account page's message: in lines as wide as the page's words (no wider page)
+  // (1.5, 8/12) the account's: its lines end where the hairlines between the rows end (a row is
+  // W - 4 wide, its words from 23, the hairline 4 short of its end); they ran 3 art px past them in
+  // German and Russian
+  for (auto& r : rows_) if (r.id == R_LOGIN_MSG) r.segs = wrap_words(r.label, std::max(40, W - 4 - 23 - 4));
+  for (auto& r : rows_) if (r.id == R_EVEN_NOTE) r.segs = wrap_words(r.label, std::max(40, W - 23 - 5));
   int air = 3;  // a section starts: a little air above its name
   // the mini player's subtitles: two small groups (the track; its size) and a footnote, with
   // even air between them (closed up only when the window cannot hold it)
@@ -2170,7 +2462,7 @@ void PlayView::layout_rows() {
     rh += breath;
     // a section name sits right on its control (its text box ends 2 px above it); above it, air
     // after another control, none after a rule (the rule already opened the section)
-    const bool sections = panel_ == Panel::More || settings_page() || panel_ == Panel::Settings || (panel_ == Panel::Style && r.checked);
+    const bool sections = panel_ == Panel::More || settings_page() || panel_ == Panel::Settings || ((panel_ == Panel::Style || panel_ == Panel::Picture || panel_ == Panel::EvenVol) && r.checked);
     // (Settings and its pages, 16/11: 2 px more between a group's name and its track, and 2 more
     // under the track: they sat too close, "tudo muito próximo e apertado")
     const int roomy = panel_ == Panel::Settings || settings_page() ? 2 : 0;
@@ -2190,8 +2482,10 @@ void PlayView::layout_rows() {
     if (r.k == RK::Brand) rh = about_compact_ ? 22 : 28;  // the name, twice as big
     if (r.k == RK::Profile) rh = about_compact_ ? 14 : 20;
     if (r.k == RK::Tools) rh = 17;
+    if (r.id == R_LOGIN_MSG || r.id == R_EVEN_NOTE) rh += 12 * std::max(0, (int)r.segs.size() - 1);  // (a second line)
     if (r.k == RK::VSlider) rh = 92;
     if (r.k == RK::Info) rh = 13;
+    if (r.k == RK::Badges) rh = 17;  // (the caps, with a little air around them)
     if (r.k == RK::CloseHeader) rh = 18;
     if (r.k == RK::Keys) rh = keys_compact_ ? (r.kh.section ? 13 : 11) : (r.kh.section ? 17 : 13);  // a group's name: air above it
     return rh;
@@ -2201,12 +2495,12 @@ void PlayView::layout_rows() {
   // (1.4.2) mid-drag, measured in the scale the window will have when the edge is let go (the
   // menu as it will be then, see panel_s)
   const double breath_s = in.sizing_s > 0 ? in.sizing_base : s_;
-  int breath = (panel_ == Panel::More || panel_ == Panel::Settings || settings_page() || panel_ == Panel::Context || panel_ == Panel::Style || panel_ == Panel::CC || panel_ == Panel::Audio || panel_ == Panel::AudioMix || panel_ == Panel::Language || panel_ == Panel::SubMini || panel_ == Panel::About || panel_ == Panel::FileInfo) && (h_ / breath_s >= 230 || in.mini_player) ? 5 : 0;
+  int breath = (panel_ == Panel::More || panel_ == Panel::Settings || settings_page() || panel_ == Panel::Context || panel_ == Panel::Style || panel_ == Panel::CC || panel_ == Panel::Audio || panel_ == Panel::AudioMix || panel_ == Panel::Online || panel_ == Panel::Account || panel_ == Panel::Language || panel_ == Panel::SubMini || panel_ == Panel::About || panel_ == Panel::FileInfo || panel_ == Panel::Picture || panel_ == Panel::EvenVol) && (h_ / breath_s >= 230 || in.mini_player) ? 5 : 0;
   if (panel_ == Panel::Settings && settings_breathless_) breath = 0;  // (the mini players too, 16/11: their menus closed up in any window; they breathe as far as they fit, below)
   // (16/11) the menus of lines get one art px more under the last line: 10 above the first line's
   // capitals and 10 under the last one's, as Settings has (they had 10 and 9)
-  const bool foot_air = panel_ == Panel::Context || panel_ == Panel::More || panel_ == Panel::Audio || panel_ == Panel::AudioMix ||
-                        panel_ == Panel::Language || panel_ == Panel::About || panel_ == Panel::Style;
+  const bool foot_air = panel_ == Panel::Context || panel_ == Panel::More || panel_ == Panel::Audio || panel_ == Panel::AudioMix || panel_ == Panel::Online ||
+                        panel_ == Panel::Language || panel_ == Panel::About || panel_ == Panel::Style || panel_ == Panel::Picture || panel_ == Panel::EvenVol;
   // the picture beside the rows: as tall as it is on top (under the header)
   auto side_floor = [&] { return side > 0 ? 8 + kRowH + breath + 94 + 4 : 0; };
   auto fits = [&] {
@@ -2273,8 +2567,8 @@ void PlayView::layout_rows() {
       if (breath > 0 && !settings_breathless_ && in.settings_examples) {
         settings_breathless_ = true;
         next = settings_first();
-      } else if (s - 0.5 >= std::max(1.0, in.home_floor_s) - 1e-9) {
-        panel_fit_ = s - 0.5;
+      } else if (px_down(s) >= std::max(1.0, in.home_floor_s) - 1e-9 && s > 1) {
+        panel_fit_ = px_down(s);
         next = settings_first();
       } else panel_fit_ = 0;  // (the column, in the pixels it was opened in)
       settings_stage(next);
@@ -2327,7 +2621,11 @@ void PlayView::layout_rows() {
     }
     r.parts.clear();
     int x0 = r.r.x, x1 = r.r.r();
-    if (r.k == RK::Slider) {
+    if (r.id == R_LOGIN_PASS) {
+      // (6/12) the eye's cell, at the field's right end: a click there shows or hides the password
+      const int bx_end = x1 - (int)std::lround(5 * s);
+      r.parts.push_back({bx_end - 15 * s, r.r.y, 15 * s, r.r.h});
+    } else if (r.k == RK::Slider) {
       // the whole strip around the track is clickable, not only the handle
       int bx = x0 + (slider_label_w() + (icon_grid() ? 17 : 0)) * s, bw = (x1 - slider_value_w() * s) - bx;
       r.parts.push_back({bx - 6 * s, r.r.y, bw + 12 * s, r.r.h});
@@ -2347,6 +2645,12 @@ void PlayView::layout_rows() {
       r.parts.push_back({px, r.r.y, 9 * s, r.r.h});
     } else if (r.k == RK::Header && r.icon) {
       r.parts.push_back({x1 - 16 * s, r.r.y, 16 * s, r.r.h});  // its own small button
+    } else if (r.k == RK::Toggle && !r.tag.empty()) {
+      // (1.5, 7/12) a switch with a page behind it: its word and arrow, a button of their own just
+      // before the switch (a click there opens the page; anywhere else on the row, the switch)
+      const int sx = x1 - (int)std::lround(5 * s) - (int)std::lround(kSwitchW * s);
+      const int bw = (word_room(r) ? text_w(r.tag, 1) + kWordButton : kArrowButton) * s;
+      r.parts.push_back({sx - 4 * s - bw, r.r.y + s, bw, r.r.h - 2 * s});
     } else if (r.k == RK::Fonts) {
       int cw = (r.r.w - 8 * s) / 3 / s * s;
       for (int i = 0; i < 3; ++i) r.parts.push_back({x0 + 4 * s + i * cw, r.r.y + 2 * s, cw, r.r.h - 4 * s});  // the rules' edges, air above and below
@@ -2363,7 +2667,7 @@ void PlayView::layout_rows() {
       int room = std::max(0, (int)((r.r.w - 4 * s - inset) - words)) / n;
       int cx0 = x0 + inset;
       for (int i = 0; i < n; ++i) {
-        int cw = (text_w(r.segs[i], s) + room) / (int)s * (int)s;
+        int cw = (text_w(r.segs[i], s) + room) / div_px(s) * (int)s;
         if (i == n - 1) cw = x1 - 4 * s - cx0;
         // (the track the same height in Settings and its pages; the rows' extra air stays under it)
         const bool roomy = panel_ == Panel::Settings || settings_page();
@@ -2450,7 +2754,7 @@ void PlayView::layout_rows() {
   // (the interface's page is as wide as Settings, which may fill a narrow window: only its height
   // steps it down, so the sheet keeps Settings' pixels)
   if (panel_fit_wanted() && s > 1 && (ph_ > panel_room_h() || (!settings_page() && pw_ > w_ - (int)std::lround(8 * s)))) {
-    panel_fit_ = std::max(1.0, s - 0.5);
+    panel_fit_ = px_down(s);  // (whole from 2 up at the small and standard sizes: in.whole_px)
     build_rows();
     layout_rows();
     return;
@@ -2550,6 +2854,8 @@ Rect PlayView::panel_rect() const {
     }
     return {x, std::clamp(y, 0, std::max(0, h_ - ph_)), pw_, ph_};
   }
+  if (panel_hold_x_ >= 0 && panel_ != Panel::None)
+    return {std::clamp(panel_hold_x_, 0, std::max(0, w_ - pw_)), std::clamp(panel_hold_y_, 0, std::max(0, h_ - ph_)), pw_, ph_};
   Rect d{(int)std::lround(px_.x), (int)std::lround(py_.x), dw_, dh_};
   if(panel_==Panel::Queue&&scene_list()) {
     Rect r=scene_list_rect();
@@ -2585,6 +2891,15 @@ Rect PlayView::panel_rect() const {
     int ymin = 0;
     if (!in.fullscreen && h_ - ph_ >= chrome_room() && x + pw_ > chrome_rect().x) ymin = chrome_room();
     y = std::clamp(y, ymin, std::max(ymin, h_ - ph_));
+    // (1.5, QA) in full screen the back arrow keeps its corner: a wide menu that reaches it steps
+    // right, as far as the window allows (Settings at "maior" on Full HD covered it in four
+    // languages); only where it cannot does it go under the arrow
+    const Rect back = back_rect().grow(gap);
+    if (in.fullscreen && x < back.r() && y < back.b()) {
+      x = std::min(back.r(), std::max(0, w_ - pw_ - (int)mg));
+      if (x < back.r()) x = std::min(back.r(), std::max(0, w_ - pw_));  // (the margin gives way first)
+      if (x < back.r() && h_ - ph_ >= back.b() && back.b() + ph_ <= (above ? d.y - gap : h_)) y = std::max(y, back.b());
+    }
     return {x, y, pw_, ph_};
   }
   // About is a page of Settings: it opens where Settings was, over the "..." that opened it (the
@@ -2596,8 +2911,8 @@ Rect PlayView::panel_rect() const {
       int up = d.y - gap - ph_, down = d.b() + gap;
       if (up >= 0) y = up; else if (down + ph_ <= h_) y = down;
     }
-    // under the window's buttons when it would reach them
-    const int top = !in.fullscreen && h_ - ph_ >= chrome_room() && (w_ + pw_) / 2 > chrome_rect().x ? chrome_room() : 0;
+    // under the window's buttons when it would reach them (and the back arrow, in full screen)
+    const int top = panel_ == Panel::Keys ? keys_top() : !in.fullscreen && h_ - ph_ >= chrome_room() && (w_ + pw_) / 2 > chrome_rect().x ? chrome_room() : 0;
     return {(w_ - pw_) / 2, std::clamp(y, top, std::max(top, h_ - ph_)), pw_, ph_};
   }
   if (panel_ == Panel::FileInfo) {
@@ -2624,7 +2939,7 @@ Rect PlayView::panel_rect() const {
     if (d.h > 0 && d.cy() > h_ / 2) hi = std::min(hi, d.y - gap - ph_);
     else if (d.h > 0) lo = std::max(lo, d.b() + gap);
     if (hi < lo) { lo = std::clamp(lo, 0, std::max(0, h_ - ph_)); hi = std::max(lo, std::max(0, h_ - ph_)); }
-    const Rect chrome_r = in.fullscreen ? Rect{} : chrome_rect().grow(2 * s_), back_r = in.fullscreen ? Rect{} : back_rect().grow(2 * s_);
+    const Rect chrome_r = in.fullscreen ? Rect{} : chrome_rect().grow(2 * s_), back_r = back_rect().grow(2 * s_);  // (the back arrow stays in full screen)
     int xs[2] = {std::max(0, w_ - pw_ - m), m};  // right side first, then left
     double ys[6] = {(lo + hi) / 2.0, (double)lo, sub.b() + 2 * s_, sub.y - ph_ - 2 * s_, (double)hi, d.b() + 4 * s_};
     long best_cost = -1;
@@ -2647,11 +2962,13 @@ Rect PlayView::panel_rect() const {
     int x = std::clamp(ctx_x_, 0, std::max(0, w_ - pw_)) / s_ * s_;
     int y = ctx_y_ + ph_ > h_ ? ctx_y_ - ph_ : ctx_y_;
     y = std::clamp(y, 0, std::max(0, h_ - ph_)) / s_ * s_;
-    // (opened by the top edge: under the window's buttons and the back arrow, when it fits there)
-    if (!in.fullscreen && y < chrome_room() && h_ - ph_ >= chrome_room()) {
-      const Rect r{x, y, pw_, ph_}, c = chrome_rect().grow(2 * s_), b = back_rect().grow(2 * s_);
+    // (opened by the top edge: under the window's buttons and the back arrow, when it fits there;
+    // 1.5, 8/12: in full screen too, where the back arrow stays and was drawn over the menu)
+    const int below = in.fullscreen ? back_rect().grow(2 * s_).b() : chrome_room();
+    if (y < below && h_ - ph_ >= below) {
+      const Rect r{x, y, pw_, ph_}, c = in.fullscreen ? Rect{} : chrome_rect().grow(2 * s_), b = back_rect().grow(2 * s_);
       auto hit = [&](const Rect& q) { return q.w > 0 && r.x < q.r() && q.x < r.r() && r.y < q.b() && q.y < r.b(); };
-      if (hit(c) || hit(b)) y = std::max({chrome_room(), c.b(), b.b()});
+      if (hit(c) || hit(b)) y = (int)(std::ceil(std::max({below, c.b(), b.b()}) / s_) * s_);
     }
     return {x, y, pw_, ph_};
   }
@@ -2686,7 +3003,7 @@ Rect PlayView::panel_rect() const {
       x = side_x;
       y = above ? d.b() - ph_ : d.y;
       y = std::clamp(y, 0, std::max(0, h_ - ph_));
-      return {x / (int)s_ * (int)s_, y / (int)s_ * (int)s_, pw_, ph_};
+      return {x / div_px(s_) * (int)s_, y / div_px(s_) * (int)s_, pw_, ph_};
     }
   }
   // nothing opens up under the window's buttons: they are drawn above every menu
@@ -2700,9 +3017,39 @@ Rect PlayView::panel_rect() const {
 
 // The row the window's own buttons take at the top (and a little air under them).
 int PlayView::chrome_room() const { return chrome_rect().b() + (int)std::lround(4 * s_); }
+// (1.5, 8/12) the shortcut sheet's top: under the window's buttons, or in full screen under the back
+// arrow (the sheet, wide and centred, reaches the corner it stands in); 8 art px of air otherwise
+int PlayView::keys_top() const {
+  if (!in.fullscreen) return std::max(chrome_room(), (int)std::lround(8 * s_));
+  return back_rect().grow((int)std::lround(2 * s_)).b() + (int)std::lround(2 * s_);
+}
 Rect PlayView::chrome_rect() const { WindowChrome c = chrome; c.s = s_; return c.area(w_); }
 
 static bool restage(Layer& L, const Canvas& base, uint64_t gen, double alpha, int x, int y);
+
+// (1.5) a picture of the film (the timeline's preview) as the film is shown with its "imagem": the
+// engine's colour, then its gain and lift, then its gamma (picture_adjust.h), on opaque pixels. The
+// detail is left out: on a picture this small it would only add grain
+static void picture_look(uint32_t* px, int stride, int w, int h, const PictureSteps& steps) {
+  const PictureEngine e = picture_engine(PictureLevels::of(steps));
+  const double gain = (e.contrast + 100) / 100, lift = e.brightness / 100, sat = (e.saturation + 100) / 100;
+  const double inv = 1 / std::exp(std::log(8.0) * e.gamma / 100);
+  uint8_t lut[256];
+  for (int i = 0; i < 256; ++i)
+    lut[i] = (uint8_t)std::lround(255 * std::clamp(std::pow(std::max(0.0, i / 255.0 * gain + lift), inv), 0.0, 1.0));
+  const bool colour = std::fabs(sat - 1) > 1e-6;
+  for (int y = 0; y < h; ++y)
+    for (uint32_t* q = px + (size_t)y * stride, *end = q + w; q < end; ++q) {
+      int r = (*q >> 16) & 255, g = (*q >> 8) & 255, b = *q & 255;
+      if (colour) {
+        const double l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        r = (int)std::lround(std::clamp(l + (r - l) * sat, 0.0, 255.0));
+        g = (int)std::lround(std::clamp(l + (g - l) * sat, 0.0, 255.0));
+        b = (int)std::lround(std::clamp(l + (b - l) * sat, 0.0, 255.0));
+      }
+      *q = (*q & 0xFF000000u) | (uint32_t)lut[r] << 16 | (uint32_t)lut[g] << 8 | lut[b];
+    }
+}
 
 // One frame of the "i" glide: the menu's box at a size between the old and the new (whole art
 // pixels, hanging from the corner both share), the new content uncovered by its moving edge
@@ -2799,7 +3146,7 @@ void PlayView::morph_frame(Layer& PL, const Rect& to, double alpha, int rise_y, 
     const double ha = !phov_.empty() ? ease_out(phov_[0]) : (hot ? 1.0 : 0.0);
     const bool on_btn = hot && ppart_ == 0 && !r.parts.empty();
     const int ty = r.r.y + (r.r.h - 12 * s) / 2 + s;
-    action_icon(M, "cue:return", {r.r.x + 3 * s, r.r.y, 12 * s, r.r.h}, s, mix(p.dim, p.fg, on_btn ? 0 : ha));
+    action_icon(M, "back", {r.r.x + 3 * s, r.r.y, 12 * s, r.r.h}, s, mix(p.dim, p.fg, on_btn ? 0 : ha));
     text(M, fit_end(r.label, std::max(0, w - r.r.x - px(43)), s), r.r.x + 23 * s, ty, s, p.fg);
     if (r.icon && !r.parts.empty() && std::string_view(r.icon) == "cue:info") {
       Rect b = r.parts[0];
@@ -2814,17 +3161,67 @@ void PlayView::morph_frame(Layer& PL, const Rect& to, double alpha, int rise_y, 
   restage(PL, morph_canvas_, (1ull << 62) | ++morph_gen_, alpha, x, y + rise_y);
 }
 
+// (1.5) the picture's held slider: its own panel, where its row is in the whole one (the same
+// width, the same air above and under it as the whole panel has above its first row and under
+// its last), in the panel's own pixels
+Rect PlayView::pic_solo_frame() const {
+  const int i = pic_solo_index();
+  if (i < 0 || rows_.empty()) return {0, 0, pw_, ph_};
+  const Rect& r = rows_[(size_t)i].r;
+  const int top = rows_[0].r.y, bottom = std::max(0, ph_ - rows_.back().r.b());
+  return {0, r.y - top, pw_, r.h + top + bottom};
+}
+
+int PlayView::pic_solo_index() const {
+  const int id = pic_solo_ ? pic_solo_ : pic_solo_last_;
+  if (panel_ != Panel::Picture || !id) return -1;
+  for (int i = 0; i < (int)rows_.size(); ++i) if (rows_[i].id == id) return i;
+  return -1;
+}
+
+// how far the rest of the panel has stepped aside (0 all there, 1 the held slider alone), eased
+double PlayView::pic_solo_k() const {
+  if (panel_ != Panel::Picture || pic_solo_index() < 0) return 0;
+  const double k = clamp01(solo_.x);
+  return k * k * (3 - 2 * k);
+}
+
 void PlayView::render_panel() {
   if(panel_==Panel::Queue) {queue_view_.draw(panel_base_,in.paused);panel_dirty_=false;++panel_gen_;return;}
+  // (1.5) the picture's slider held: the whole panel dissolves into the slider's own (both drawn,
+  // mixed by how far it has gone); once there, only the slider's is drawn
+  const double k = pic_solo_k();
+  const int held = k > 0.001 ? pic_solo_index() : -1;
+  if (held < 0) render_panel_rows(panel_base_, -1);
+  else if (k >= 0.999) render_panel_rows(panel_base_, held);
+  else {
+    render_panel_rows(panel_base_, -1);
+    render_panel_rows(solo_canvas_, held);
+    panel_base_.mix_with(solo_canvas_, k);
+  }
+  if (held < 0 && !solo_canvas_.px.empty()) solo_canvas_ = Canvas{};
+  if(list_panel())render_sub_list();
+  panel_dirty_ = false;
+  ++panel_gen_;
+}
+
+// The panel's rows into `c` (the whole panel's size): all of them in their box, or `only` that one
+// in a box of its own around it (pic_solo_frame)
+void PlayView::render_panel_rows(Canvas& c, int only) {
   const Palette& p = P();
   double s = list_panel()?cc_scale_:panel_==Panel::Keys?keys_s_:panel_draw_s();
-  Canvas& c = panel_base_;
   if (!pic_page() || !in.settings_examples || (settings_compact_ && !settings_side_)) hints_canvas_ = Canvas{};
   c.resize(pw_, ph_);
-  draw_panel(c, 0, 0, pw_ / s, ph_ / s, s, kPanelProfile, p.bg, kPanelFill, p.edge, 1.0);
+  if (only < 0) {
+    draw_panel(c, 0, 0, pw_ / s, ph_ / s, s, kPanelProfile, p.bg, kPanelFill, p.edge, 1.0);
+  } else {
+    c.clear_transparent();
+    const Rect f = pic_solo_frame();
+    draw_panel(c, f.x, f.y, (int)std::lround(f.w / s), (int)std::lround(f.h / s), s, kPanelProfile, p.bg, kPanelFill, p.edge, 1.0);
+  }
   int act_row = kb_ ? pfocus_ : phover_;
   const int text_col = icon_grid() ? 23 : 6;  // with any icon, every label starts on the same column
-  if (pic_side() && !rows_.empty()) {
+  if (only < 0 && pic_side() && !rows_.empty()) {
     // the picture beside the rows: under the header, on the left, a hairline between them
     const int top = rows_[0].r.b() + (int)s;
     // (whole pixels at a half-step scale: the column ends where the rows' column begins)
@@ -2842,6 +3239,7 @@ void PlayView::render_panel() {
   for (int i = 0; i < (int)rows_.size(); ++i) {
     Row& r = rows_[i];
     if(list_panel()&&r.id==list_row())continue;
+    if (only >= 0 && i != only) continue;
     bool hot = act_row == i;
     double ha = i < (int)phov_.size() ? ease_out(phov_[i]) : (hot ? 1.0 : 0.0);
     int ty = r.r.y + (r.r.h - 12 * s) / 2 + s;  // text top, cap centered
@@ -2875,10 +3273,28 @@ void PlayView::render_panel() {
         break;
       case RK::Info: {
         int label_width = r.checked || r.right.empty() ? 0 : info_label_w_ * s;
-        if (label_width) text(c, r.label, r.r.x + 6 * s, ty, s, p.dim);
+        // (1.5, 8/12) the card's lines: their small sign, in the labels' grey, before the label
+        if (!r.tag.empty() && label_width) {
+          if (const BitmapDef* b = bmp(r.tag)) c.bitmap(b, r.r.x + 6 * s + (7 - b->w) / 2 * s, ty + (9 - b->h) / 2 * s + s, s, p.dim);
+          text(c, r.label, r.r.x + (6 + kInfoSign) * s, ty, s, p.dim);
+        } else if (label_width) text(c, r.label, r.r.x + 6 * s, ty, s, p.dim);
         std::string value = r.right.empty() ? r.label : r.right;
         value = fit_middle(value, std::max(0, r.r.w - (int)(12 * s) - label_width), s);
         text(c, value, r.r.x + 6 * s + label_width, ty, s, p.fg);
+        break;
+      }
+      case RK::Badges: {
+        // (1.5, 8/12) the file's words at a glance: small filled caps, as the shortcut sheet's keys
+        // but 2 art px taller, so a word's tail ("fps") stays inside its cap
+        int x = r.r.x + 6 * s;
+        const int bh = 13 * s, by = r.r.y + (r.r.h - bh) / 2;
+        for (const std::string& b : r.segs) {
+          const int bw = (text_w(b, 1) + 7) * s;  // (4 art px each side: a letter carries 1 after it)
+          if (x + bw > r.r.r() - 4 * s) break;  // (a narrow window: the ones that fit)
+          c.cornered({x, by, bw, bh}, s, p.press, 1.0);
+          text(c, b, x + 4 * s, by + s, s, p.fg);
+          x += bw + 3 * s;
+        }
         break;
       }
       case RK::Brand: {
@@ -2896,6 +3312,21 @@ void PlayView::render_panel() {
         // one line: "made with ♥ by" and the name, which is a link to their profile
         const int x0 = r.r.x + text_col * s;
         if (ha > 0) c.cornered(r.r, s, p.hover, ha);
+        if (r.id == R_LOGIN_SIGNUP) {  // (1.5) "criar uma conta" (Biel, 2/12: only that): a link, as the credit's name
+          const int nw = text(c, r.label, x0, ty, s, mix(p.fg, p.pixel, ha));
+          if (hot) c.fill(x0, ty + 10 * s, nw, s, p.dim);
+          break;
+        }
+        if (r.id == R_ONLINE_CREDIT) {  // (1.5) "legendas do OpenSubtitles.com": the words grey, the name a link
+          const std::string credit = tr(str::online_credit);
+          const size_t marker = credit.find("{name}");
+          int x = x0;
+          x += text(c, credit.substr(0, marker), x, ty, s, p.dim);
+          const int nw = text(c, r.label, x, ty, s, mix(p.fg, p.pixel, ha));
+          if (hot) c.fill(x, ty + 10 * s, nw, s, p.dim);
+          if (marker != std::string::npos) text(c, credit.substr(marker + 6), x + nw, ty, s, p.dim);
+          break;
+        }
         if (!CUE_OFFICIAL_BUILD) {  // another build: whose project it comes from
           const int lw = text(c, std::string(tr(str::about_original)) + " · ", x0, ty, s, p.dim);
           const int nw = text(c, r.label, x0 + lw, ty, s, mix(p.fg, p.pixel, ha));
@@ -3052,7 +3483,7 @@ void PlayView::render_panel() {
         break;
       }
       case RK::Hint:
-        if (panel_ == Panel::More || panel_ == Panel::Settings || settings_page() || (panel_ == Panel::Style && r.checked) ||
+        if (panel_ == Panel::More || panel_ == Panel::Settings || settings_page() || ((panel_ == Panel::Style || panel_ == Panel::Picture || panel_ == Panel::EvenVol) && r.checked) ||
             (panel_ == Panel::SubMini && !(i > 0 && rows_[i - 1].k == RK::Separator))) {
           // a section name: its icon and its words like any entry's, just not clickable
           int hy = r.r.b() - 14 * s;
@@ -3061,15 +3492,41 @@ void PlayView::render_panel() {
         } else {
           // (the mini player's footnote: its lowercase sits in the middle between the rule and the edge)
           const int fy = panel_ == Panel::SubMini ? r.r.y : ty;
-          text(c, r.label, r.r.x + text_col * s, fy, s, mix(p.faint, p.dim, 0.55));
+          if (panel_ == Panel::Online && online_working() && r.id == R_ONLINE_LOOKING)
+            shimmer_text(c, r.label, r.r.x + text_col * s, fy, s, online_since_, mix(p.faint, p.dim, 0.55));  // (1.5) "procurando"
+          else if ((r.id == R_LOGIN_MSG || r.id == R_EVEN_NOTE) && !r.segs.empty()) {
+            // ("volume equilibrado"'s: a new choice's words come in, 0.22 s)
+            // (its lines in the middle of the row, as one line is in its own)
+            const double in_k = r.id == R_EVEN_NOTE && note_t0_ >= 0 && !reduce_motion() ? clamp01((last_now_ - note_t0_) / 0.22) : 1.0;
+            const int top = r.id == R_EVEN_NOTE ? fy - (int)(r.segs.size() - 1) * 6 * (int)s : fy;
+            for (size_t k = 0; k < r.segs.size(); ++k)
+              text(c, r.segs[k], r.r.x + text_col * s, top + (int)k * 12 * (int)s, s, mix(p.faint, p.dim, 0.55), in_k * (2 - in_k));
+          }
+          else if (r.id == R_LOGIN_CAPS) {
+            // (1.5, 5/12) Caps Lock: its key's mark where the fields have theirs, the words in white
+            // (grey with the fields while they are sent)
+            const Rgb ink = in.account_state == PlayInput::AccountState::Working ? p.dim : p.fg;
+            action_icon(c, "caps", {r.r.x + 3 * s, r.r.y, 12 * s, r.r.h}, s, ink);
+            text(c, r.label, r.r.x + text_col * s, fy, s, ink);
+          }
+          else text(c, r.label, r.r.x + text_col * s, fy, s, mix(p.faint, p.dim, 0.55));
         }
         if (!r.right.empty()) text(c, r.right, r.r.r() - (int)std::lround(5 * s) - text_w(r.right, s), ty, s, p.fg);  // (over the plus's glyph)
         break;
       case RK::Header: {
         bool on_btn = hot && ppart_ == 0 && !r.parts.empty();
         if (ha > 0 && !on_btn) c.cornered(r.r, s, p.hover, ha);
-        action_icon(c, "cue:return", {r.r.x + 3 * s, r.r.y, 12 * s, r.r.h}, s, mix(p.dim, p.fg, on_btn ? 0 : ha));
-        text(c, r.label, r.r.x + 23 * s, ty, s, p.fg);
+        action_icon(c, "back", {r.r.x + 3 * s, r.r.y, 12 * s, r.r.h}, s, mix(p.dim, p.fg, on_btn ? 0 : ha));
+        if (panel_ == Panel::Picture && cmp_k_.x > 0.001) {
+          // (1.5) the header's button held: "imagem" rises away and "original" rises in, whole art
+          // px at a time, while the film turns back to the file's own
+          const double k = clamp01(cmp_k_.x), e = k * k * (3 - 2 * k);
+          const int lift = (int)std::lround(e * 3) * (int)s, rise = (int)std::lround((1 - e) * 3) * (int)s;
+          text(c, r.label, r.r.x + 23 * s, ty - lift, s, p.fg, 1 - e);
+          text(c, tr(str::picture_original), r.r.x + 23 * s, ty + rise, s, p.fg, e);
+        } else {
+          text(c, r.label, r.r.x + 23 * s, ty, s, p.fg);
+        }
         if (r.icon && !r.parts.empty() && std::string_view(r.icon) == "cue:info") {
           // Settings: the examples on or off; lit and underlined by a pixel while they show
           const Rect& b = r.parts[0];
@@ -3078,6 +3535,16 @@ void PlayView::render_panel() {
           const Rgb ink = on || on_btn ? p.fg : p.dim;
           action_icon(c, r.icon, {b.x + (b.w - 12 * (int)s) / 2, b.y + (b.h - 12 * (int)s) / 2, 12 * (int)s, 12 * (int)s}, s, ink);
           if (on) c.fill(b.cx() - (int)s, b.b() - 2 * (int)s, 2 * (int)s, (int)s, ink);
+        } else if (r.icon && !r.parts.empty() && std::string_view(r.icon) == "compare") {
+          // (1.5) the picture: held, the film as the file is; lit and underlined by a pixel while
+          // held, as the Settings' "i" while its examples show
+          const Rect& b = r.parts[0];
+          const double k = clamp01(cmp_k_.x);
+          const double lit = std::max(on_btn ? 1.0 : 0.0, k);
+          if (lit > 0) c.cornered(b, s, p.hover, lit);
+          const Rgb ink = mix(p.dim, p.fg, lit);
+          action_icon(c, r.icon, {b.x, b.y, b.w, b.h}, s, ink);
+          if (k > 0.001) c.fill(b.cx() - (int)s, b.b() - 2 * (int)s, 2 * (int)s, (int)s, ink, k);
         } else if (r.icon && !r.parts.empty()) {
           const Rect& b = r.parts[0];
           if (on_btn && r.enabled) c.cornered(b, s, p.hover);
@@ -3090,11 +3557,14 @@ void PlayView::render_panel() {
       }
       case RK::Toggle: {
         if (!r.enabled) ha = 0;
-        if (ha > 0) c.cornered(r.r, s, p.hover, ha);
+        const bool on_word = hot && ppart_ == 0 && !r.tag.empty() && !r.parts.empty();  // (1.5, 7/12: its word and arrow)
+        if (ha > 0 && !on_word) c.cornered(r.r, s, p.hover, ha);
         double k = std::clamp(tsw_[std::clamp((int)r.id, 0, (int)tsw_.size() - 1)].x, -0.15, 1.15);   // overshoots a hair, like a real switch
         double kc = r.enabled ? clamp01(k) : 0.0;
         if (r.icon) action_icon(c, r.icon, {r.r.x + 3 * s, r.r.y, 12 * s, r.r.h}, s, mix(mix(p.dim, p.fg, kc), p.fg, ha));
-        if (r.id == R_SUB_SYNC_AUTO && in.sub_sync_phase == 1 && !reduce_motion()) {
+        if (r.id == R_ONLINE_AUTO && online_working()) {
+          shimmer_text(c, r.label, r.r.x + text_col * s, ty, s, online_since_, p.dim);  // (1.5) looking online, as the sync listens
+        } else if (r.id == R_SUB_SYNC_AUTO && in.sub_sync_phase == 1 && !reduce_motion()) {
           // listening: a light runs through the words, again and again, as a thing at work
           const double u = std::fmod(std::max(0.0, last_now_ - in.sub_sync_since), kShimmer) / kShimmer * 1.8 - 0.4;
           const int lx = r.r.x + text_col * s, lw = std::max(1, text_w(r.label, s));
@@ -3112,7 +3582,18 @@ void PlayView::render_panel() {
         }
         // the welcome's switch, one art px a cell: the film's colour on, a black stone for a knob
         int sx = r.r.r() - (int)std::lround(5 * s) - (int)std::lround(kSwitchW * s), sy = (r.r.y + (r.r.h - kSwitchH * s) / 2) / s * s;
-        if (!r.enabled && !r.reason.empty()) text(c, r.reason, sx - 6 * s - text_w(r.reason, s), ty, s, p.faint);
+        int words_end = sx;  // (where the grey words end: before the switch, or before the word's button)
+        if (!r.tag.empty() && !r.parts.empty()) {
+          // (1.5, 7/12) where it acts, in a word, and the arrow into its page: grey as a value is,
+          // white with its own light under the pointer (as the header's buttons)
+          const Rect& b = r.parts[0];
+          if (on_word) c.cornered(b, s, p.hover);
+          const Rgb ink = on_word ? p.fg : r.checked ? p.dim : mix(p.faint, p.dim, 0.5);
+          if (word_room(r)) text(c, r.tag, b.x + 4 * (int)s, ty, s, ink);  // (a narrow window: the arrow alone)
+          c.bitmap(bmp("chev-right5"), b.r() - 3 * (int)s - 3 * (int)s, r.r.y + (r.r.h - 5 * s) / 2 / s * s, s, ink);
+          words_end = b.x + 2 * (int)s;
+        }
+        if (!r.reason.empty()) text(c, r.reason, words_end - 6 * s - text_w(r.reason, s), ty, s, p.faint);  // (unavailable, or: where it acts)
         // (at work: the switch breathes in the film's colour, with the light in its words; Biel,
         // 24/11: "o status de trabalhando, com a cor do filme como nas outras coisas")
         Rgb on_ink = state_ink();
@@ -3120,8 +3601,89 @@ void PlayView::render_panel() {
           const double breath = 0.5 + 0.5 * std::cos(6.283185307179586 * (last_now_ - in.sub_sync_since) / kShimmer);
           on_ink = mix(mix(p.dim, state_ink(), 0.55), state_ink(), breath);
         }
+        if (r.id == R_ONLINE_AUTO && online_working() && r.checked) {
+          const double breath = 0.5 + 0.5 * std::cos(6.283185307179586 * (last_now_ - online_since_) / kShimmer);
+          on_ink = mix(mix(p.dim, state_ink(), 0.55), state_ink(), breath);
+        }
         draw_switch(c, sx, sy, s, k, on_ink, ha, r.enabled);
         (void)kc;
+        break;
+      }
+      case RK::Field: {
+        // (1.5) a line to type in: a box from the text column to the right edge, lighter and with a line
+        // of light under it while it has the keyboard; the field's name inside, grey, while it is
+        // empty; what is typed in white, a password as dots (as many as fit, the last ones); the caret
+        // (Biel, 2/12: the boxes stood too close, unlike the other menus' rows: each box is the row's
+        // height less 6 px, 4 above and 2 below, so two fields have the menus' own air between them
+        // and the words, on the same line as every other row's, sit in the middle of their box)
+        const int bx = r.r.x + (text_col - 4) * (int)s;
+        const Rect box{bx, r.r.y + 4 * (int)s, r.r.r() - (int)std::lround(5 * s) - bx, r.r.h - 6 * (int)s};
+        c.cornered(box, s, r.checked ? mix(p.hover, p.fg, 0.10) : p.hover, 1.0);
+        if (r.checked) c.fill(box.x + (int)s, box.b() - (int)s, box.w - 2 * (int)s, (int)s, p.dim);
+        if (r.icon) action_icon(c, r.icon, {r.r.x + 3 * (int)s, box.y, 12 * (int)s, box.h}, s, r.checked ? p.fg : mix(p.dim, p.fg, ha));
+        const int tx = box.x + 4 * (int)s;
+        const bool secret = r.id == R_LOGIN_PASS;
+        const bool empty = secret ? r.track <= 0 : r.label.empty();
+        const Rgb ink = r.enabled ? p.fg : p.dim;  // (locked while signing in: what was sent, greyed)
+        int end = tx;
+        // (Ctrl+A, 5/12) the whole field selected: a block of the accent behind what it holds, no caret
+        const bool all = r.checked && login_all_ && !empty;
+        // (6/12) the password's marks at the field's right end: Caps Lock (white, when on), the eye
+        const int marks = secret ? pass_marks_w() * (int)s : 0;
+        const int room = box.w - 10 * (int)s - marks;
+        const bool plain = secret && login_show_;
+        const std::string& plain_text = login_pass_;
+        // (1.5, 8/12) a view of the field's end, never a copy: the password shown by the eye was copied
+        // at every frame drawn, each copy left in freed memory
+        auto tail = [&](const std::string& t) -> std::string_view {
+          std::string_view shown = t;
+          while (text_w(shown, s) > room && !shown.empty()) {
+            size_t cut = 1;
+            while (cut < shown.size() && ((unsigned char)shown[cut] & 0xC0) == 0x80) ++cut;
+            shown.remove_prefix(cut);
+          }
+          return shown;
+        };
+        if (secret) {
+          int mx = box.r() - 3 * (int)s;
+          if (const BitmapDef* eb = bmp(login_show_ ? "eye" : "eye-shut")) {
+            mx -= eb->w * (int)s;
+            const bool eh = hot && ppart_ == 0;
+            c.bitmap(eb, mx, box.y + (box.h - eb->h * (int)s) / 2 / div_px(s) * (int)s, s, eh || login_show_ ? p.fg : p.dim);
+          }
+          if (in.caps_lock)
+            if (const BitmapDef* cb = bmp("caps")) {
+              mx -= (cb->w + 4) * (int)s;
+              c.bitmap(cb, mx, box.y + (box.h - cb->h * (int)s) / 2 / div_px(s) * (int)s, s, r.enabled ? p.fg : p.dim);
+            }
+        }
+        if (all) {
+          int w = 0;
+          if (plain) w = text_w(tail(plain_text), s);
+          else if (secret) w = (int)std::min<int64_t>(r.track, std::max(1, room / (6 * (int)s))) * 6 * (int)s - 2 * (int)s;
+          else {
+            std::string shown = r.label;
+            while (text_w(shown, s) > room && !shown.empty()) {
+              size_t cut = 1;
+              while (cut < shown.size() && ((unsigned char)shown[cut] & 0xC0) == 0x80) ++cut;
+              shown.erase(0, cut);
+            }
+            w = text_w(shown, s);
+          }
+          c.fill(tx - (int)s, box.y + 2 * (int)s, w + 2 * (int)s, box.h - 4 * (int)s, mix(p.hover, p.dim, 0.6));  // (a grey block: the white dots stay readable on it)
+        }
+        if (empty) text(c, r.right, tx + (r.checked ? 3 * (int)s : 0), ty, s, p.dim);
+        else if (plain) end = tx + text(c, tail(plain_text), tx, ty, s, ink);  // (shown: as typed, its end)
+        else if (secret) {
+          const int fit = std::max(1, room / (6 * (int)s));
+          const int dots = (int)std::min<int64_t>(r.track, fit);
+          for (int k = 0; k < dots; ++k) c.cells(".##." "####" "####" ".##.", 4, 4, tx + k * 6 * (int)s, ty + 4 * (int)s, s, ink);
+          end = tx + dots * 6 * (int)s - 2 * (int)s;
+        } else {
+          // (a name longer than the box: its end, where the caret is)
+          end = tx + text(c, tail(r.label), tx, ty, s, ink);
+        }
+        if (r.checked && !all) c.fill(end + (empty ? 0 : (int)s), box.y + 2 * (int)s, (int)s, box.h - 4 * (int)s, p.fg);
         break;
       }
       case RK::Picker: {
@@ -3154,10 +3716,15 @@ void PlayView::render_panel() {
           c.bitmap(bm, r.r.x + 3 * s + (12 * s - bm->w * s) / 2, r.r.y + (r.r.h - bm->h * s) / 2 / s * s, s, mix(p.dim, p.fg, ha), 1.0, true);
         } else if (r.icon) action_icon(c, r.icon, {r.r.x + 3 * s, r.r.y, 12 * s, r.r.h}, s, r.checked ? p.fg : mix(p.dim, p.fg, ha));
         (void)on_col;
-        text(c, r.label, r.r.x + 23 * s, ty, s, r.enabled ? p.fg : p.faint);  // labels white, unavailable dark grey
+        if (r.id == R_ONLINE && online_working()) shimmer_text(c, r.label, r.r.x + 23 * s, ty, s, online_since_, p.dim);  // (1.5) looking online
+        else if (r.id == R_LOGIN_GO && login_working()) shimmer_text(c, r.label, r.r.x + 23 * s, ty, s, login_since_, p.dim);  // (1.5, 5/12) "entrando…"
+        else text(c, r.label, r.r.x + 23 * s, ty, s, r.enabled ? p.fg : p.faint);  // labels white, unavailable dark grey
         // the right-hand column, on whole pixels: the arrow, a shortcut and the switches end on the
         // same pixel at every scale (at 1.5, 2.5... the arrow ended one pixel further out)
         const int col_end = r.r.r() - (int)std::lround(5 * s), chev_x = col_end - (int)std::lround(3 * s);
+        if (r.id == R_ACCOUNT_OUT)  // (6/12) "sair": a door, grey, white under the pointer
+          if (const BitmapDef* bm = bmp("exit"))
+            c.bitmap(bm, col_end + (int)std::lround(s) - bm->w * (int)s, r.r.y + (r.r.h - bm->h * (int)s) / 2 / div_px(s) * (int)s, s, mix(p.dim, p.fg, ha));
         if (!r.right.empty())  // values grey
           text(c, r.right, (r.k == RK::Submenu ? chev_x - (int)std::lround(4 * s) : col_end + (int)std::lround(s)) - text_w(r.right, s), ty, s, r.enabled ? p.dim : p.faint);
         if (r.k == RK::Submenu) c.bitmap(bmp("chev-right5"), chev_x, r.r.y + (r.r.h - 5 * s) / 2 / s * s, s, mix(p.dim, p.fg, ha));
@@ -3203,7 +3770,7 @@ void PlayView::render_panel() {
           const double za = reduce_motion() ? 1.0 : std::clamp((last_now_ - reset_t0_) / 0.2, 0.0, 1.0);
           if (zh) c.cornered(z, s, p.hover, za);
           if (const BitmapDef* bm = bmp("back-zero"))
-            c.bitmap(bm, z.x + (z.w - bm->w * (int)s) / 2, z.y + (full_h - bm->h * (int)s) / 2 / (int)s * (int)s, s,
+            c.bitmap(bm, z.x + (z.w - bm->w * (int)s) / 2, z.y + (full_h - bm->h * (int)s) / 2 / div_px(s) * (int)s, s,
                      fade(mix(p.bg, zh ? p.fg : p.dim, za)), 1.0, false);
         }
         int vw = text_w(r.right, s);
@@ -3286,7 +3853,7 @@ void PlayView::render_panel() {
         // the values' column: from the track's end to the row's, each value in its middle (on the grid)
         auto value_x = [&](const std::string& v) {
           const int x1 = r.r.r() - 4 * s, x0 = bar.r();
-          return x0 + std::max(0, (x1 - x0 - text_w(v, s)) / 2) / (int)s * (int)s;
+          return x0 + std::max(0, (x1 - x0 - text_w(v, s)) / 2) / div_px(s) * (int)s;
         };
         int bx = bar.x + 6 * s, bw = bar.w - 12 * s, by = (r.r.cy() / s - 1) * s;
         double f = clamp01((r.value - r.minv) / (r.maxv - r.minv));
@@ -3367,7 +3934,7 @@ void PlayView::render_panel() {
           int ty2 = cell.y + (cell.h - 12 * s) / 2 + s;
           if (k < (int)r.seg_icons.size() && r.seg_icons[k]) {
             // the icon and the words as one group, centred in the cell
-            int gx = cell.x + (cell.w - tw - 13 * (int)s) / 2 / (int)s * (int)s;
+            int gx = cell.x + (cell.w - tw - 13 * (int)s) / 2 / div_px(s) * (int)s;
             action_icon(c, r.seg_icons[k], {gx, cell.y, 9 * s, cell.h}, s, ink);
             text(c, r.segs[k], gx + 13 * s, ty2, s, ink);
           } else text(c, r.segs[k], cell.x + (cell.w - tw) / 2, ty2, s, ink);
@@ -3428,9 +3995,6 @@ void PlayView::render_panel() {
       }
     }
   }
-  if(list_panel())render_sub_list();
-  panel_dirty_ = false;
-  ++panel_gen_;
 }
 
 // ── Settings: each choice shown at work ─────────────────────────────
@@ -3452,6 +4016,7 @@ void PlayView::settings_demo_track(double now) {
     switch (id) {
       case R_AMBIENT: case R_AMBIENT_STR: demo = D_AMBIENT; break;
       case R_SMOOTH: demo = D_SMOOTH; break;
+      case R_EVEN_VOLUME: demo = D_EVEN; break;
       case R_CHAPTERS_ON: demo = D_CHAPTERS; break;
       case R_UISCALE: case R_INTERFACE: demo = D_SIZE; if (rows_[row].id == R_UISCALE && !kb_) seg = ppart_; break;
       case R_MUSIC_LOOK: demo = D_LOOK; if (!kb_) seg = ppart_; break;
@@ -3468,7 +4033,7 @@ void PlayView::settings_demo_track(double now) {
   if (demo != demo_) { demo_ = demo; demo_t0_ = now; panel_dirty_ = true; }
   if (seg != demo_seg_) { demo_seg_ = seg; panel_dirty_ = true; }
   // the moving pictures (smoothing; any picture fading in) are drawn again 30 times a second
-  const bool moving = demo_ == D_SMOOTH || demo_ == D_TILT || demo_ == D_LOOK || demo_ == D_MUSIC || now - demo_t0_ < 0.2;
+  const bool moving = demo_ == D_SMOOTH || demo_ == D_EVEN || demo_ == D_TILT || demo_ == D_LOOK || demo_ == D_MUSIC || now - demo_t0_ < 0.2;
   if (moving && in.settings_examples && (!settings_compact_ || settings_side_)) {
     int frame = (int)std::floor(now * 30);
     if (frame != demo_frame_) { demo_frame_ = frame; panel_dirty_ = true; }
@@ -3610,6 +4175,7 @@ void PlayView::render_preview(Canvas& destination, const Rect& target_box, doubl
   switch (demo_) {
     case D_AMBIENT: say = phover_ >= 0 && phover_ < (int)rows_.size() && rows_[phover_].id == R_AMBIENT_STR ? str::settings_strength_desc : str::settings_ambient_desc; break;
     case D_SMOOTH: say = str::settings_smooth_desc; break;
+    case D_EVEN: say = in.even_where == 0 ? str::settings_even_volume_desc : kEvenWhereNotes[(int)even_where_of(in.even_where)]; break;
     case D_SIZE: say = str::settings_size_desc; break;
     case D_BG: say = str::settings_controls_bg_desc; break;
     case D_LOOK: say = str::settings_look_desc; break;
@@ -3690,6 +4256,32 @@ void PlayView::render_preview(Canvas& destination, const Rect& target_box, doubl
         };
         if (k == 0) post(std::floor(ph * 9) / 9, a);  // a few big steps: the judder
         else { post(std::max(0.0, ph - 0.03), 0.18 * a); post(std::max(0.0, ph - 0.015), 0.35 * a); post(ph, a); }
+      });
+      break;
+    }
+    case D_EVEN: {
+      // (1.5) the film's sound as a line of bars: a voice, steady, then an explosion. Off, the
+      // explosion towers over the voice; on, it is held near it and the voice is where it was
+      pair(str::settings_off, str::settings_on, in.even_volume ? 1 : 0, [&](int k, const Rect& scr, double a, double u) {
+        c.fill(scr.x, scr.y, scr.w, scr.h, P().screen, a);
+        const int U = std::max(1, (int)std::lround(u));
+        const int n = std::max(8, scr.w / (2 * U) - 1);
+        const int base = scr.b() - 3 * U, full = scr.h - 6 * U;
+        // the sound moves past, slowly (the same for both screens)
+        const double ph = std::fmod(now / 3.2, 1.0);
+        for (int i = 0; i < n; ++i) {
+          const double f = std::fmod((double)i / n + ph, 1.0);
+          const bool bang = f > 0.55 && f < 0.75;
+          const double voice = 0.28 + 0.10 * std::fabs(std::sin(i * 1.7 + 0.6)) * (1 + std::sin(f * 40));
+          const double boom = 0.92 - 0.35 * std::fabs((f - 0.65) / 0.10);
+          const double hv = bang ? (k == 0 ? boom : std::min(boom, 0.30 + 0.12 * (boom - 0.5) * 2)) : voice;
+          const int h = std::max(U, (int)std::lround(std::clamp(hv, 0.05, 1.0) * full / U) * U);
+          const Rgb col = bang ? Rgb{236, 186, 112} : P().fg;
+          c.fill(scr.x + U + i * 2 * U, base - h, U, h, col, a * (bang ? 1.0 : 0.85));
+        }
+        // the voice's level: a faint line across
+        const int vy = base - (int)std::lround(0.38 * full / U) * U;
+        c.fill(scr.x + U, vy, scr.w - 2 * U, std::max(1, U / 2), P().dim, 0.5 * a);
       });
       break;
     }
@@ -3786,6 +4378,7 @@ void PlayView::render_preview(Canvas& destination, const Rect& target_box, doubl
 }
 
 void PlayView::open_panel(Panel pn, int btn, double now) {
+  panel_hold_x_ = panel_hold_y_ = -1;
   tag_shown_.clear(); tag_t0_ = -1;  // (the sync's word: no change to show from a menu that was away)
   // (Micro and the strip have no room for the list: it does not open there, and closes when the
   // window is sized down to them)
@@ -3795,7 +4388,10 @@ void PlayView::open_panel(Panel pn, int btn, double now) {
   cc_drag_=false;
   if(pn==Panel::CC&&panel_!=Panel::CC)cc_scroll_.snap(0);
   if(pn==Panel::Chapters&&panel_!=Panel::Chapters)cc_scroll_.snap(0);
+  if(pn==Panel::Online&&panel_!=Panel::Online)cc_scroll_.snap(0);
   style_y_ = -1;  // re-place the style editor each time it opens
+  // the button the menu belongs to (kept while the menu goes to a page of its own and back)
+  if (!(panel_ != Panel::None && btn == panel_btn_ && pn != Panel::More)) panel_own_btn_ = btn;
   // a button that lives in "..." right now: its menu opens over "..." (where the button went)
   if (btn > B_NONE && btn < B_COUNT && btn != B_TIMELINE && btn != B_DOCKBG && !in_bar(btn) && in_bar(B_MORE)) btn = B_MORE;
   if (pn == Panel::More) more_collapsed_ = false;  // decided afresh by the menu's own layout
@@ -3828,6 +4424,17 @@ void PlayView::open_panel(Panel pn, int btn, double now) {
   if (pn == Panel::CC && panel_ != Panel::CC && in.sid > 0 && in.sub_sync_mode == 1 && in.sub_sync_phase != 1 &&
       (in.kind == SubKind::Text || in.kind == SubKind::Ass))
     act(PA::SubSyncLook);
+  // (1.5) the account's page: the keyboard in its first empty field; left any way: the password wiped
+  if (panel_ == Panel::Account && pn != Panel::Account) wipe_password();
+  if (pn == Panel::Account && panel_ != Panel::Account) {
+    login_focus_ = login_name_.empty() ? 0 : 1;
+    login_all_ = false;
+    login_show_ = false;
+    using AS = PlayInput::AccountState;
+    if (in.account_state == AS::Refused || in.account_state == AS::Offline || in.account_state == AS::Busy ||
+        in.account_state == AS::Email)
+      in.account_state = AS::Idle;  // (an old try's word)
+  }
   panel_ = pn;
   panel_btn_ = btn;
   contact_k_ = 0;
@@ -3835,7 +4442,7 @@ void PlayView::open_panel(Panel pn, int btn, double now) {
   build_rows();
   layout_rows();
   if (card_) {
-    layout_dock();  // (the card's controls make room for its list, or take it back)
+    relayout_card_dock();  // (the card's controls make room for its list, or take it back)
     if (!card_) layout_rows();  // (the Compacto steps aside for the list's own composition: laid out again for it)
   }
   if(pn==Panel::Queue) {queue_view_.opened();ph_=queue_view_.height();}
@@ -3844,7 +4451,7 @@ void PlayView::open_panel(Panel pn, int btn, double now) {
     if (r.k == RK::Toggle && r.id < (int)tsw_.size()) { tsw_[r.id] = Spring::rd(0.3, 0.66, 0.01); tsw_[r.id].snap(r.checked ? 1 : 0); }
   pfocus_ = -1;
   if (kb_) for (int i = 0; i < (int)rows_.size(); ++i) if (selectable(rows_[i])) { pfocus_ = i; break; }
-  if(pn==Panel::CC||pn==Panel::Chapters) {
+  if((pn==Panel::CC||pn==Panel::Chapters||pn==Panel::Online)&&list_panel()) {  // (the chosen version in view, 5/12)
     for(int i=cc_first_;i<cc_first_+cc_count_;++i)if(rows_[i].checked) {sub_ensure_visible(i,true);if(kb_)pfocus_=i;break;}
   }
   if (!was) { if(pvis_.v<=0) {pvis_.v=0;prise_.snap(5);} }
@@ -3856,7 +4463,24 @@ void PlayView::open_panel(Panel pn, int btn, double now) {
   activity(now);
 }
 
+// (1.5, 10/12) the list opened or closed in a wide, low song window: the composition changes (the
+// column beside the cover, the list's own) but the bar kept its old place, the controls stuck over
+// the cover after the list closed, or running past the window's edge while it was open. Now the bar
+// glides to the new place, as it does when the window's frame changes
+void PlayView::relayout_card_dock() {
+  const double was_tx = px_.target, was_ty = py_.target;
+  layout_dock();
+  if (dragging_dock_) return;
+  double tx, ty;
+  place_target(tx, ty);
+  if (vis_.v <= 0.01 || reduce_motion()) { px_.snap(tx); py_.snap(ty); }
+  else if (std::fabs(tx - was_tx) > 0.5 || std::fabs(ty - was_ty) > 0.5) { px_.target = tx; py_.target = ty; }
+  dock_dirty_ = true;
+}
+
 void PlayView::close_panel() {
+  panel_hold_x_ = panel_hold_y_ = -1;
+  if (panel_ == Panel::Account) wipe_password();  // (1.5)
   hints_entering_ = false;
   hints_canvas_ = Canvas{};
   if (panel_ == Panel::None) return;
@@ -3869,7 +4493,7 @@ void PlayView::close_panel() {
   pvis_.target = 0;
   slider_row_ = -1;
   // (the card's list; and a song's small-window composition that stepped aside for the list comes back)
-  if (list && (card_ || (in.audio_only && in.cover_scene))) layout_dock();
+  if (list && (card_ || (in.audio_only && in.cover_scene))) relayout_card_dock();
   sub_hover_ = false;
   dock_dirty_ = true;
 }
@@ -3899,6 +4523,43 @@ int PlayView::hit_panel(int x, int y, int* part) const {
 
 // One step back to a readable subtitle: the person's own default, or Cue's when it already is
 // that. Pressed again right after, it undoes the reset (nothing is lost by a slip of the hand).
+// (1.5) "restaurar padrão" in the picture's panel, as the style's: first back to the default ("usar
+// como padrão"), from there to the file's own; "desfazer" right after puts it back as it was. The
+// handles and the film glide there
+void PlayView::pic_reset(double now) {
+  if (pic_undo_ok_ && in.picture == pic_undo_target_) {
+    in.picture = pic_undo_;
+    pic_undo_ok_ = false;
+    toast(tr(str::style_undone), nullptr, now);
+  } else {
+    const PlayInput::Picture target = in.picture != in.picture_default ? in.picture_default : PlayInput::Picture{};
+    if (in.picture == target) return;
+    pic_undo_ = in.picture;
+    pic_undo_target_ = target;
+    in.picture = target;
+    pic_undo_ok_ = true;
+    toast(tr(str::picture_restored), nullptr, now);
+  }
+  pic_send_all();
+  build_rows();
+  layout_rows();
+  panel_dirty_ = true;
+}
+
+void PlayView::pic_release() {
+  if (slider_row_ >= 0 && slider_row_ < (int)rows_.size() && pic_row(rows_[(size_t)slider_row_].id)) {
+    slider_set(slider_row_, mx_, false);
+    slider_row_ = -1;
+  }
+  if (pic_solo_ || pic_press_) { pic_solo_ = 0; pic_press_ = 0; }
+  if (in.picture_compare) { in.picture_compare = false; act(PA::PictureCompare, 0); }
+  panel_dirty_ = true;
+}
+
+void PlayView::pic_send_all() {
+  for (int w = 0; w < 4; ++w) act(PA::Picture, in.picture.get(w), w);
+}
+
 void PlayView::reset_style(double now) {
   resetting_ = true;
   if (undo_ok_ && in.style == undo_target_) {
@@ -3981,6 +4642,25 @@ void PlayView::slider_set(int row, int x, bool live) {
   }
   // the notch holds the handle within a few px of art of it: the usual value is easy to land back on
   if (r.mark > -1e8 && r.maxv > r.minv && std::fabs(v - r.mark) / (r.maxv - r.minv) * (bw / s_) < 3.0) v = r.mark;
+  if (pic_row(r.id)) {
+    // (1.5) under the hand the handle and the film follow the pointer between two steps (the
+    // handle glides to it first when the press lands away from it); let go, both settle on the
+    // nearest step. The words beside it always say that step
+    const int w = pic_which(r.id), step = (int)std::lround(v);
+    in.picture.set(w, step);
+    pic_undo_ok_ = false;
+    if (live) {
+      if (pic_knob_live_[w]) pic_knob_[w].snap(v);
+      else pic_knob_[w].target = v;
+      act(PA::Picture, v, w | kPictureLive);
+    } else {
+      pic_knob_live_[w] = false;
+      pic_knob_[w].target = step;
+      act(PA::Picture, step, w);
+    }
+    build_rows(); layout_rows(); panel_dirty_ = true;
+    return;
+  }
   if (r.id == R_SIZE) in.style.size = (int)std::lround(v / 2) * 2;
   if (r.id == R_TEXT) in.style.text_op = (int)std::lround(v / 5) * 5;
   if (r.id == R_BG) in.style.bg_op = (int)std::lround(v / 5) * 5;
@@ -4020,6 +4700,19 @@ void PlayView::panel_adjust(int row, int dir, double now) {
       if (to != in.mini_sub_size) { in.mini_sub_size = to; act(PA::MiniSubSize, to); build_rows(); layout_rows(); }
       break;
     }
+    case R_PIC_BRIGHT: case R_PIC_CONTRAST: case R_PIC_COLOR: case R_PIC_SHARP: {  // (1.5) one step, gliding
+      if (!r.enabled) break;
+      const int w = pic_which(r.id);
+      const int to = std::clamp(in.picture.get(w) + dir, PictureSteps::lowest(w), PictureSteps::highest(w));
+      if (to != in.picture.get(w)) {
+        in.picture.set(w, to);
+        pic_knob_[w].target = to;
+        pic_undo_ok_ = false;
+        act(PA::Picture, to, w);
+        build_rows(); layout_rows(); panel_dirty_ = true;
+      }
+      break;
+    }
     case R_SIZE: in.style.size = std::clamp(in.style.size + 2 * dir, 28, 72); style_changed(false); break;
     case R_TEXT: in.style.text_op = std::clamp(in.style.text_op + 5 * dir, 10, 100); style_changed(false); break;
     case R_BG: in.style.bg_op = std::clamp(in.style.bg_op + 5 * dir, 0, 100); style_changed(false); break;
@@ -4036,7 +4729,9 @@ void PlayView::panel_adjust(int row, int dir, double now) {
     case R_MUTE: if ((dir > 0) != r.checked) { act(PA::ToggleMute); tsw_[R_MUTE].target = dir > 0 ? 1 : 0; } break;
     case R_CHAPTERS_ON: if ((dir > 0) != r.checked) { act(PA::ChaptersOn, dir > 0 ? 1 : 0); in.chapters_on = r.checked = dir > 0; tsw_[R_CHAPTERS_ON].target = dir > 0 ? 1 : 0; } break;
     case R_SMOOTH: if ((dir > 0) != r.checked) { act(PA::SmoothMotion, dir > 0 ? 1 : 0); in.smooth_motion = dir > 0; tsw_[R_SMOOTH].target = dir > 0 ? 1 : 0; } break;
-    case R_SUB_SYNC_AUTO: if ((dir > 0) != r.checked) { toggle_sync_mode(); tsw_[R_SUB_SYNC_AUTO].target = in.sub_sync_mode; } break;
+    case R_ONLINE_AUTO: if ((dir > 0) != r.checked) { act(PA::OnlineAuto, dir > 0 ? 1 : 0); in.online_auto = r.checked = dir > 0; tsw_[R_ONLINE_AUTO].target = dir > 0 ? 1 : 0; } break;
+    case R_EVEN_VOLUME: if ((dir > 0) != r.checked) { act(PA::EvenVolume, dir > 0 ? 1 : 0); in.even_volume = r.checked = dir > 0; tsw_[R_EVEN_VOLUME].target = dir > 0 ? 1 : 0; } break;
+    case R_SUB_SYNC_AUTO: if ((dir > 0) != r.checked) { toggle_sync_mode(now); tsw_[R_SUB_SYNC_AUTO].target = in.sub_sync_mode; } break;
     case R_OVF_LOOP: toggle_loop(now); break;
     case R_VOLUME: {
       double v = std::clamp((in.muted ? 0.0 : in.volume) + 5 * dir, 0.0, kVolMax);
@@ -4044,7 +4739,7 @@ void PlayView::panel_adjust(int row, int dir, double now) {
       build_rows(); layout_rows(); dock_dirty_ = true;
       break;
     }
-    case R_CONTROLS_FREE: if ((dir > 0) != r.checked) { act(PA::ControlsFree, dir > 0 ? 0 : 1); r.checked = dir > 0; tsw_[R_CONTROLS_FREE].target = r.checked ? 1 : 0; } break;  // (on: with the background)
+    case R_CONTROLS_FREE: if ((dir > 0) != r.checked) { hold_panel_place(); act(PA::ControlsFree, dir > 0 ? 0 : 1); r.checked = dir > 0; tsw_[R_CONTROLS_FREE].target = r.checked ? 1 : 0; } break;  // (on: with the background)
     case R_UISCALE: act(PA::UiScale, next_ui_size(in.ui_scale, dir)); break;
     case R_MUSIC_LOOK: if (int v = std::clamp(in.music_look + (dir > 0 ? 1 : -1), 0, 2); v != in.music_look) act(PA::MusicLook, v); break;
     case R_MUSIC_COLOR: if ((dir > 0) != in.music_mono) { act(PA::MusicMono, dir > 0 ? 1 : 0); in.music_mono = dir > 0; } break;
@@ -4137,6 +4832,25 @@ void PlayView::panel_click(int row, int part, int x, double now) {
     case R_SIZE: case R_TEXT: case R_BG: case R_OUTLINE: case R_LINEGAP: case R_TRACK: case R_AMBIENT_STR:
       if (part == 0 && r.enabled) { slider_row_ = row; slider_set(row, x, true); }
       break;
+    case R_PIC_BRIGHT: case R_PIC_CONTRAST: case R_PIC_COLOR: case R_PIC_SHARP:
+      // (1.5) pressed: the handle comes to the pointer, the film with it. Moved, or held a moment,
+      // the rest of the panel steps aside and this row stays over the film alone, in its place
+      if (part == 0 && r.enabled) {
+        pic_press_ = r.id; pic_press_t_ = now; pic_press_x_ = x;
+        pic_knob_live_[pic_which(r.id)] = false;
+        slider_row_ = row;
+        slider_set(row, x, true);
+      }
+      break;
+    case R_PIC_LINKS:
+      if (part >= 0 && part < (int)r.segs.size() && ((r.seg >> part) & 1)) {
+        if (part == 1) { pic_reset(now); break; }
+        in.picture_default = in.picture;
+        act(PA::PictureDefault);
+        ack_until_ = now + 1.3;
+        build_rows(); layout_rows(); panel_dirty_ = true;
+      }
+      break;
     case R_LINKS:
       if (part >= 0 && part < (int)r.segs.size() && ((r.seg >> part) & 1)) {
         if (part == 1) { reset_style(now); break; }
@@ -4146,6 +4860,25 @@ void PlayView::panel_click(int row, int part, int x, double now) {
       break;
     case R_AUDIO_TRACK: act(PA::SelectAudio, 0, r.track); break;
     case R_AUDIO_MIX: open_panel(Panel::AudioMix, panel_btn_, now); break;
+    case R_ONLINE:
+      // nothing looked for this film yet: opening the page looks (Biel, 30/11: an empty page asked
+      // for "buscar de novo" first)
+      if (in.online_state == PlayInput::OnlineState::Idle && in.online.empty()) {
+        act(PA::OnlineSearch);
+        in.online_state = PlayInput::OnlineState::Searching;
+      }
+      open_panel(Panel::Online, panel_btn_, now);
+      break;
+    case R_BACK_CC: open_panel(Panel::CC, panel_btn_, now); break;
+    case R_ONLINE_AUTO: act(PA::OnlineAuto, r.checked ? 0 : 1); in.online_auto = r.checked = !r.checked; tsw_[R_ONLINE_AUTO].target = in.online_auto ? 1 : 0; break;
+    case R_ONLINE_PICK:
+      if (r.track >= 0 && r.track < (int64_t)in.online.size() && !in.online[(size_t)r.track].chosen) {
+        act(PA::OnlinePick, (double)r.track);
+        for (size_t i = 0; i < in.online.size(); ++i) in.online[i].chosen = (int64_t)i == r.track;
+        build_rows(); layout_rows(); panel_dirty_ = true;
+      }
+      break;
+    case R_ONLINE_AGAIN: if (r.enabled) act(PA::OnlineSearch); break;
     case R_BACK_AUDIO: open_panel(Panel::Audio, panel_btn_, now); break;
     case R_AUDIO_MIX_ALL: {
       // a switch like the boxes above it: all on, or back to the one track heard before
@@ -4175,6 +4908,12 @@ void PlayView::panel_click(int row, int part, int x, double now) {
     }
     case R_SPEED: open_panel(Panel::Speed, panel_btn_, now); break;
     case R_BACK_MORE:
+      if (panel_ == Panel::Picture && part == 0 && !r.parts.empty()) {  // (1.5) held: the original
+        in.picture_compare = true;
+        act(PA::PictureCompare, 1);
+        panel_dirty_ = true;
+        break;
+      }
       if (panel_ == Panel::Settings && part == 0 && !r.parts.empty()) {  // the header's own button: the examples
         // the menu as it stands, to glide from (only when it is fully in view)
         if (!reduce_motion() && pvis_.v >= 1 && !panel_base_.px.empty() && closing_rect_.w > 0) {
@@ -4197,11 +4936,24 @@ void PlayView::panel_click(int row, int part, int x, double now) {
     case R_REMOTE: close_panel(); act(PA::Remote); break;
     case R_LANGUAGE: { const bool from = panel_ == Panel::Settings; open_panel(Panel::Language, panel_btn_, now); lang_from_settings_ = from; build_rows(); layout_rows(); break; }
     case R_SETTINGS: open_panel(Panel::Settings, panel_btn_, now); break;
+    case R_PICTURE: open_panel(Panel::Picture, panel_btn_, now); break;
     case R_BACK_SETTINGS: open_panel(Panel::Settings, panel_btn_, now); break;
     case R_LANG_OPT:
       if ((int)r.opt != in.language) { in.language = (int)r.opt; act(PA::Language, r.opt); }
       break;
     case R_LINKEDIN: act(PA::OpenLinkedIn); break;
+    case R_ONLINE_CREDIT: act(PA::OpenOpenSubtitles); break;
+    case R_ACCOUNT_OPEN: open_account(now); break;
+    case R_ACCOUNT_OUT: act(PA::AccountLogout); break;
+    case R_BACK_ONLINE: open_panel(Panel::Online, panel_btn_, now); break;
+    case R_LOGIN_NAME: case R_LOGIN_PASS:
+      if (r.id == R_LOGIN_PASS && part == 0) login_show_ = !login_show_;  // (the eye, 6/12)
+      login_focus_ = r.id == R_LOGIN_NAME ? 0 : 1;
+      login_all_ = false;
+      build_rows(); layout_rows(); panel_dirty_ = true;
+      break;
+    case R_LOGIN_GO: if (r.enabled) try_login(); break;
+    case R_LOGIN_SIGNUP: act(PA::OpenSignUp); break;
     case R_GITHUB: act(PA::OpenGitHub); break;
     case R_EMAIL: act(PA::OpenEmail); break;
     case R_CONTACTS:
@@ -4210,6 +4962,7 @@ void PlayView::panel_click(int row, int part, int x, double now) {
     case R_FILE_INFO: act(PA::FileInfo); open_panel(Panel::FileInfo, B_NONE, now); break;
     case R_DISMISS: close_panel(); break;
     case R_LICENSES: act(PA::OpenLicenses); break;
+    case R_DONATE: act(PA::OpenDonate); break;
     case R_KEYS: open_panel(Panel::Keys, panel_btn_, now); break;
     case R_UPDATE: act(PA::Update); break;
     case R_AUDIO_ROW: open_panel(Panel::Audio, panel_btn_, now); break;
@@ -4222,7 +4975,7 @@ void PlayView::panel_click(int row, int part, int x, double now) {
     case R_AMBIENT: act(PA::Ambient, r.checked ? 0 : 1); sw_.target = r.checked ? 0 : 1; tsw_[R_AMBIENT].target = sw_.target; break;
     case R_HOME_COVERS: act(PA::HomeCovers, r.checked ? 0 : 1); in.home_covers = r.checked = !r.checked; tsw_[R_HOME_COVERS].target = in.home_covers ? 1 : 0; layout_rows(); panel_dirty_ = true; break;
     case R_COVER_TILT: act(PA::CoverTilt, r.checked ? 0 : 1); in.cover_tilt = !r.checked; sw_.target = r.checked ? 0 : 1; tsw_[R_COVER_TILT].target = sw_.target; break;
-    case R_CONTROLS_FREE: act(PA::ControlsFree, r.checked ? 1 : 0); r.checked = !r.checked; tsw_[R_CONTROLS_FREE].target = r.checked ? 1 : 0; break;
+    case R_CONTROLS_FREE: hold_panel_place(); act(PA::ControlsFree, r.checked ? 1 : 0); r.checked = !r.checked; tsw_[R_CONTROLS_FREE].target = r.checked ? 1 : 0; break;
     case R_UISCALE: if (part >= 0) act(PA::UiScale, ui_size_choice(part)); break;
     case R_MUSIC_LOOK: if (part >= 0 && part != in.music_look) act(PA::MusicLook, part); break;
     case R_MUSIC_COLOR: if (part >= 0 && (part == 1) != in.music_mono) { act(PA::MusicMono, part); in.music_mono = part == 1; } break;
@@ -4240,7 +4993,20 @@ void PlayView::panel_click(int row, int part, int x, double now) {
     case R_FS_ROW: act(PA::Fullscreen); close_panel(); break;
     case R_MINI: close_panel(); act(PA::MiniPlayer, in.mini_player ? 0 : 1); break;  // an action: the menu goes, the window changes
     case R_SMOOTH: act(PA::SmoothMotion, r.checked ? 0 : 1); in.smooth_motion = !r.checked; tsw_[R_SMOOTH].target = r.checked ? 0 : 1; break;
-    case R_SUB_SYNC_AUTO: toggle_sync_mode(); tsw_[R_SUB_SYNC_AUTO].target = in.sub_sync_mode; break;
+    case R_EVEN_VOLUME:
+      // (1.5, 7/12) its word and arrow: where it acts, on a page of its own (back comes here)
+      if (part == 0 && !r.tag.empty()) { even_from_ = panel_; open_panel(Panel::EvenVol, panel_btn_, now); break; }
+      act(PA::EvenVolume, r.checked ? 0 : 1); in.even_volume = !r.checked; r.checked = in.even_volume; tsw_[R_EVEN_VOLUME].target = in.even_volume ? 1 : 0; break;
+    case R_EVEN_WHERE:
+      if ((int)r.opt != in.even_where) {
+        in.even_where = (int)r.opt;
+        act(PA::EvenWhere, r.opt);
+        note_t0_ = now;  // (the footnote's words cross to the new ones)
+        build_rows(); layout_rows(); panel_dirty_ = true;
+      }
+      break;
+    case R_BACK_EVEN: open_panel(even_from_, panel_btn_, now); break;
+    case R_SUB_SYNC_AUTO: toggle_sync_mode(now); tsw_[R_SUB_SYNC_AUTO].target = in.sub_sync_mode; break;
     // (17/11: the row changes with it, and chapters_on is in the panel's signature. The row kept the state of
     // when the panel opened, so a quick second click sent the same choice again and nothing moved until the
     // panel was opened afresh: the home's "show pictures" bug of 16b, here)
@@ -4354,7 +5120,7 @@ Rect PlayView::sub_rect_at(double pos) const {
       int x0 = std::min(u.x, r.x), y0 = std::min(u.y, r.y), x1 = std::max(u.r(), r.r()), y1 = std::max(u.b(), r.b());
       u = {x0, y0, x1 - x0, y1 - y0};
     }
-    return u.grow((int)std::lround(4 * h_ / 720.0 * subtitle_typography_scale(w_,h_,in.preview_aspect,in.sub_ref_h,in.style.size,in.style.tracking)));  // the background box pads it a little
+    return u.grow((int)std::lround(kSubBoxPad * h_ / 720.0 * subtitle_typography_scale(w_,h_,in.preview_aspect,in.sub_ref_h,in.style.size,in.style.tracking)));  // the background box pads it a little
   }
   const double k=h_/720.0*(style_caps(in.style,in.kind).size?subtitle_typography_scale(w_,h_,in.preview_aspect,in.sub_ref_h,in.style.size,in.style.tracking):1.0);
   double fs = in.style.size * k;
@@ -4606,9 +5372,11 @@ void PlayView::compose(double now) {
       mx = card_col_.x + slide;
       my = card_col_.y + (card_col_.h - music_base_.h) / 2;
     } else if (card_) {
-      // the card: centred in the column beside the cover, at its top
+      // the card: centred in the column beside the cover, at its top (tall: under the cover); the
+      // song's mini player: centred in its room over the playback, gliding with the bar
+      // (layout_dock)
       mx = card_col_.x + (card_col_.w - music_base_.w) / 2 + slide;
-      my = card_words_y_;
+      my = cmode_ == 0 ? card_words_at() + (int)std::lround(py_.x - py_.target) : card_words_y_;
     } else if (V.words_beside()) {
       mx = (int)std::lround(scene_words_x(S, V)) + slide;
       my = (int)std::lround(lerp(cr.cy() - music_base_.h / 2.0, (double)cr.y, list_over() ? 0.0 : std::clamp(list_k_.x, 0.0, 1.0)));
@@ -4693,7 +5461,7 @@ void PlayView::compose(double now) {
   if (vis_.v > 0 && viewport_vis_.v > 0) {
     if (dock_dirty_) render_dock();
     Rect d = dock_rect();
-    restage(D, dock_base_, dock_gen_, ease_out(vis_.v) * ease_out(viewport_vis_.v) * (1 - ease_out(edit_.x)), d.x, d.y);
+    restage(D, dock_base_, dock_gen_, ease_out(vis_.v) * ease_out(viewport_vis_.v) * (1 - ease_out(edit_.x)) * (1 - ease_out(clamp01(solo_.x))), d.x, d.y);
   } else if (D.visible) { D.visible = false; D.dirty = true; D.lgen = 0; }
 
   // panel
@@ -4732,7 +5500,10 @@ void PlayView::compose(double now) {
   if (ta > 0) {
     if (toast_dirty_ || T.c.w == 0) {
       if (next_toast_ && !next_name_.empty()) {
-        int W=std::min(w_ - (int)(2*kMargin*s), 270*(int)s), H=42*s;
+        // (1.5, 8/12) sized in the pixel the window has: at 1.5 or 3.5 it took the whole part only
+        // (270 x 1 and x 3), a narrower notice than designed, the name cut early and the x off its box
+        auto a=[&](double v){return (int)std::lround(v*s);};
+        int W=std::min(w_ - (int)(2*kMargin*s), a(270)), H=a(42);
         T.c.resize(W,H); T.c.clear_transparent(); draw_plate(T.c,0,W,H,s,p);
         int imageW=56*s,imageH=32*s,ix=5*s,iy=5*s;
         T.c.fill_pixels(ix,iy,imageW,imageH,p.bg);
@@ -4742,7 +5513,7 @@ void PlayView::compose(double now) {
             image.px[y*imageW+x]=next_picture_.px[(y*48/imageH)*84+x*84/imageW];
           T.c.blit(image,ix,iy);
         } else if(auto icon=bmp("folder")) T.c.bitmap(icon,ix+imageW/2-5*s,iy+imageH/2-4*s,s,p.dim);
-        int x=66*s, room=std::max((int)(20*s),W-x-24*(int)s);
+        int x=a(66), room=std::max(a(20),W-x-a(24));
         auto fit=[&](std::string text) {
           if(text_w(text,s)<=room) return text;
           while(!text.empty() && text_w(text+"...",s)>room) {
@@ -4752,9 +5523,10 @@ void PlayView::compose(double now) {
         };
         text(T.c,fit(toast_text_),x,8*s,s,p.dim);
         text(T.c,fit(next_name_),x,23*s,s,p.fg);
-        toast_btn_rect_={W-21*(int)s,4*(int)s,17*(int)s,H-8*(int)s};
+        toast_btn_rect_={W-a(21),a(4),a(17),H-a(8)};
         if(toast_hot_) T.c.cornered(toast_btn_rect_,s,p.hover,1);
-        if(auto cross=bmp("cross")) T.c.bitmap(cross,W-16*s,17*s,s,p.fg);
+        // (the x in the middle of its box, on the window's pixel grid)
+        if(auto cross=bmp("cross")) T.c.bitmap(cross,toast_btn_rect_.x+(int)((toast_btn_rect_.w-cross->w*s)/2/s)*s,toast_btn_rect_.y+(int)((toast_btn_rect_.h-cross->h*s)/2/s)*s,s,p.fg);
         toast_base_=T.c; toast_dirty_=false; ++toast_gen_;
       } else {
       // (29/11, Biel) resuming shows its other choice, "from the start", as a button of its own
@@ -4774,6 +5546,10 @@ void PlayView::compose(double now) {
       int room = std::max((int)(40 * s), w_ - 2 * (int)(kMargin * s) - iw - 14 * (int)s - bw);
       std::vector<std::string> lines = text_w(shown, s) <= room ? std::vector<std::string>{shown}
                                                                  : wrap_lines(shown, room, s);
+      // (1.5, 8/12) a word longer than the room (a file's name without spaces, "Twin.Peaks.S01E06.
+      // Cooper's.Dream.1080p..."): its middle gives way, as the file's card does. It ran past both
+      // edges of a vertical video's window on a notebook
+      for (auto& l : lines) if (text_w(l, s) > room) l = fit_middle(l, room, s);
       int tw = 0;
       for (auto& l : lines) tw = std::max(tw, text_w(l, s));
       int W = tw + iw + 14 * s + bw, H = (17 + 12 * ((int)lines.size() - 1)) * s + (timed ? 3 * (int)s : 0);
@@ -4843,6 +5619,18 @@ void PlayView::compose(double now) {
       }
     }
     int tx = (w_ - toast_base_.w) / 2 / s * s, ty = kMargin * s + (int)std::lround((1 - ta) * -3) * s;
+    {
+      // (1.5, 8/12) wide enough to reach the window's buttons (or the back arrow, on the left): under
+      // them, as the menus are (in a small window a long name touched them, 1 to 3 px). By the
+      // place alone, not by whether they show: a notice that jumped as they came and went would
+      // be worse than one a little lower
+      const Rect c = in.fullscreen ? Rect{} : chrome_rect().grow(2 * s), b = back_rect().grow(2 * s);
+      const bool reach = (c.w > 0 && tx + toast_base_.w > c.x) || tx < b.r();
+      if (reach) {
+        const int under = (int)(std::ceil((std::max(c.b(), b.b()) + 2 * s) / s) * s);
+        ty += std::max(0, under - (int)(kMargin * s));
+      }
+    }
     if (!reduce_motion() && tt >= 0.14 && tt < 0.22) ty += (int)s;  // (29/11) it lands: an art px past its place, then back
     toast_rect_ = {tx, ty, toast_base_.w, toast_base_.h};
     // what comes next, by itself: a 1 px line inside its foot, as "skip intro"'s, shorter by whole
@@ -4866,7 +5654,7 @@ void PlayView::compose(double now) {
     T.visible = false; T.dirty = true; T.lgen = 0; toast_text_.clear();
     toast_btn_ = toast_hot_ = false;
     toast_btn_label_.clear();
-    toast_btn_undo_ = toast_sync_ = false;
+    toast_btn_undo_ = toast_sync_ = toast_online_ = toast_account_ = false;
   }
 
   // "Skip intro": a small plate over the bar's right end (under it when the bar sits at the top),
@@ -5045,7 +5833,7 @@ void PlayView::compose(double now) {
         if (h > 0) BL.c.cornered({0, 0, br.w, br.h}, s, p.hover, a * h);
         // the mini player's corner: back to full size (home is a step further, from the full player)
         // (Micro: full screen, as the rascunho; home is a step further, from a larger window)
-        action_icon(BL.c, in.mini_player ? "expand" : card_ && cmode_ == 2 ? "fs-enter" : "cue:return", {0, 0, br.w, br.h}, s, mix(p.dim, p.fg, h), a);
+        action_icon(BL.c, in.mini_player ? "expand" : card_ && cmode_ == 2 ? "fs-enter" : "back", {0, 0, br.w, br.h}, s, mix(p.dim, p.fg, h), a);
         BL.x = br.x; BL.y = br.y;
         BL.visible = true;
         BL.dirty = true;
@@ -5055,6 +5843,40 @@ void PlayView::compose(double now) {
 
   // timeline tooltip, or the name of a button after 450 ms still (Omni)
   Layer& TP = layers[L_TIP];
+  {
+    // (1.5) the picture's header button, still under the pointer: what holding it does, on the
+    // bar's own plate, over the button (under it when the panel touches the window's top)
+    const bool on = panel_ == Panel::Picture && !kb_ && phover_ == 0 && ppart_ == 0 && !rows_.empty() && !rows_[0].parts.empty() &&
+                    !in.picture_compare && !pic_solo_ && slider_row_ < 0 && pvis_.v > 0.9;
+    if (!on) pic_tip_since_ = -1;
+    else if (pic_tip_since_ < 0) pic_tip_since_ = now;
+    if (on && now - pic_tip_since_ > tok::tip_delay) {
+      const double k = ease_out((now - pic_tip_since_ - tok::tip_delay) / tok::tip_in);
+      const std::string label = tr(str::picture_compare);
+      const Rect pr = panel_rect(), b = rows_[0].parts[0];
+      const int W = text_w(label, s) + 10 * s, H = 16 * s, cue = 4 * s;
+      const int at = pr.x + b.cx();
+      const int nx = std::clamp(at - W / 2, 0, std::max(0, w_ - W)) / s * s;
+      const bool up = pr.y + b.y - H - cue < 0;  // (the caret points up: the plate under the button)
+      int ny = up ? pr.y + b.b() + cue : pr.y + b.y - H - cue;
+      ny += (int)std::lround((1 - k) * 2 * s) * (up ? -1 : 1);  // slides 2 px of art into place
+      const int oy = up ? 3 * s : 0;
+      const int caret = std::clamp((at - nx) / s * s, 3 * s, W - 4 * s);
+      const std::string sig = "picture|" + label + "|" + std::to_string((int)(k * 20)) + "|" + std::to_string(caret) + (up ? "^" : "v");
+      if (sig != tip_text_ || nx != TP.x || ny - oy != TP.y || !TP.visible) {
+        tip_text_ = sig;
+        TP.c.resize(W, H + 4 * s);
+        TP.c.clear_transparent();
+        draw_plate(TP.c, oy, W, H, s, p, caret, up);
+        text(TP.c, label, 5 * s, oy + 2 * s, s, p.fg);
+        TP.c.scale_alpha(k);
+        TP.x = nx; TP.y = ny - oy;
+        TP.visible = true;
+        TP.dirty = true;
+      }
+      return;
+    }
+  }
   {
     static const str::Id names[] = {str::kCount, str::tip_volume, str::kCount, str::tip_rewind, str::kCount,
                                     str::tip_forward, str::tip_subtitles, str::tip_audio, str::kCount, str::tip_more};
@@ -5104,6 +5926,16 @@ void PlayView::compose(double now) {
       }
       ny += (int)std::lround((1 - k) * 2 * s) * (top ? -1 : 1);  // slides 2 px of art into place
       const int oy = top ? 3 * s : 0;  // (the caret over the plate when it points up)
+      // (1.5, 8/12) never over an open menu or sheet: a button's name is not worth covering the
+      // menu's last row (the shortcut sheet's "acertar a legenda" sat under "pausar espaço")
+      if (panel_ != Panel::None && pvis_.v > 0.05) {
+        const Rect pr = panel_rect(), tr_{nx, ny - oy, W, H + 4 * s};
+        if (tr_.x < pr.r() && pr.x < tr_.r() && tr_.y < pr.b() && pr.y < tr_.b()) {
+          if (TP.visible) { TP.visible = false; TP.dirty = true; }
+          tip_text_.clear();
+          return;
+        }
+      }
       const int caret = std::clamp((d.x + br.cx() - nx) / s * s, 3 * s, W - 4 * s);
       std::string sig = label + "|" + hint + "|" + std::to_string((int)(k * 20)) + "|" + std::to_string(caret) + (top ? "^" : "v");
       if (sig != tip_text_ || nx != TP.x || ny - oy != TP.y) {
@@ -5170,7 +6002,8 @@ void PlayView::compose(double now) {
     const int at = scrubbing_ ? dd.x + tl_.x + shown_tl_px_ : std::clamp(mx_, dd.x + tl_.x, dd.x + tl_.r());
     const int caret = std::clamp((at - nx) / s * s, 3 * s, W - 4 * s);
     std::string sig = tip_ts_ + "|" + tip_chapter_ + "|" + std::to_string(thumb_gen_) + "|" + std::to_string((int)(k * 40)) + "|" +
-                      std::to_string(caret) + (up ? "^" : "v");
+                      std::to_string(caret) + (up ? "^" : "v") + "|" + std::to_string(in.picture.bright) + "," + std::to_string(in.picture.contrast) +
+                      "," + std::to_string(in.picture.color) + (in.picture_compare ? "o" : "");
     if (TP.visible && sig == tip_text_ && nx == TP.x && ny == TP.y && TP.c.w == W && TP.c.h == CH) return;
     if (sig != tip_text_ || TP.c.w != W || TP.c.h != CH) {
       tip_text_ = sig;
@@ -5206,6 +6039,9 @@ void PlayView::compose(double now) {
           }
           previous_row = sy;
         }
+        // (1.5) as the film is shown: its light, contrast and colour ("imagem"; the original while
+        // the panel's button is held)
+        if (!in.picture.plain() && !in.picture_compare) picture_look(TP.c.px.data() + (size_t)(oy + pad) * W + image_x, W, image_w, fh, in.picture);
       }
       int lw = text_w(tip_ts_, s);
       if (!tip_chapter_.empty()) {
@@ -5301,6 +6137,7 @@ void PlayView::end_viewport_transition(double now) {
 }
 
 void PlayView::reset(double now) {
+  sync_signal_shown_ = false;  // (1.5: a new file, a new listening)
   begin_preview(); hover_ = B_NONE; tl_left_at_ = -1;  // (another file: never the last one's picture)
   next_notice("", now);
   close_panel();
@@ -5364,16 +6201,21 @@ void PlayView::render_music() {
   // (under the cover in a close composition and in the list's header, one and a half at most:
   // the words are a caption there, not a headline)
   double ts = s;
-  // (the card too: its column is narrow, a title at twice the type stood far from its artist)
-  const bool caption = header || (card_ && cmode_ != 5 && cmode_ != 4) || (!beside && !centre && !card_);
-  for (double f : {2.0, 1.5}) if (!long_title && !(caption && f > 1.5) && text_w(in.music_title, std::round(s * f * 2) / 2) <= room) { ts = std::round(s * f * 2) / 2; break; }
+  // (the card too: its column is narrow, a title at twice the type stood far from its artist;
+  // not the song's mini player: its column has the room, 9/12, Biel: "o nome da música minúsculo")
+  const bool caption = header || (card_ && cmode_ != 5 && cmode_ != 4 && cmode_ != 0) || (!beside && !centre && !card_);
+  // (1.5, Biel 10/12: "o título tá gigante, dá pra reduzir uns 5~7%?") the song's mini player: twice
+  // the type less a half pixel, the smallest step down on the art grid (10% at 2.5, 8% at 3)
+  const bool mini_card = card_ && cmode_ == 0 && in.mini_player && !in.fullscreen;
+  auto title_px = [&](double f) { return mini_card && f == 2.0 ? std::max(px_round(s * 1.5), s * 2 - 0.5) : px_round(s * f); };
+  for (double f : {2.0, 1.5}) if (!long_title && !(caption && f > 1.5) && text_w(in.music_title, title_px(f)) <= room) { ts = title_px(f); break; }
   // the artist a size up in the card and under the centred cover, when it fits
   double as = s;
-  if (centre && text_w(who, std::round(s * 2.5) / 2) <= room) as = std::round(s * 2.5) / 2;
+  if (centre && text_w(who, px_round(s * 1.25)) <= room) as = px_round(s * 1.25);
   // the strip (28/11): the title at one and a half, the artist a step up, whatever the song (the
   // words do not change size from one song to the next: a long title is cut at its column's end),
   // as long as the column has room for a few words at that size
-  if (strip && (strip_line_ || room >= (int)std::lround(100 * s))) { ts = std::round(s * 3) / 2; as = std::max(s, std::floor(s * 2.5) / 2); }
+  if (strip && (strip_line_ || room >= (int)std::lround(100 * s))) { ts = px_round(s * 1.5); as = std::max(s, px_floor(s * 1.25)); }
   // the card: the words keep to the room above the playback (a small card: a size down, then
   // the artist at the type's size, then the title too)
   bool card_link = cmode_ == 0;  // (the small windows' cards: no list line, as the rascunho)
@@ -5389,8 +6231,13 @@ void PlayView::render_music() {
       return hh;
     };
     while (height(ts, as, card_link) > card_words_h_) {
-      if (as > s) as = s;
-      else if (ts > s) ts = std::max(s, std::round((ts - s / 2) * 2) / 2);
+      // (1.5, 10/12: the song's mini player keeps its title's size, as it had it, over 1.4.2's
+      // controls: the list's line comes closer, then goes ("..." has the list too), before the title
+      // steps down)
+      if (cmode_ == 0 && in.mini_player && list_gap > 8) list_gap = 8;
+      else if (cmode_ == 0 && in.mini_player && card_link) card_link = false;
+      else if (as > s) as = s;
+      else if (ts > s) ts = std::max(s, px_round(ts - s / 2));
       else if (list_gap > 8) list_gap = 8;  // (a small card: the list's line comes closer before it goes)
       else if (card_link) card_link = false;
       else break;
@@ -5427,6 +6274,7 @@ void PlayView::render_music() {
   if (!link.empty()) h = ly + 12 * (int)s + 3 * (int)s;
   music_base_.resize(wmax, h);
   music_base_.clear_transparent();
+  if (card_ && cmode_ == 0) { card_words_px_ = h; card_cap_px_ = (int)std::lround(kCapTop * ts); }  // (the mini player's block: layout_dock)
   const bool flush = beside || (card_ && (cmode_ == 3 || cmode_ == 4));  // (the strip and the wide and low: from the left, as the rascunho)
   text(music_base_, title, flush ? 0 : (wmax - tw) / 2, 0, ts, p.fg);
   if (!artist.empty()) text(music_base_, artist, flush ? 0 : (wmax - aw) / 2, (int)std::lround(12 * ts) + gap, as, p.dim);
@@ -5487,13 +6335,13 @@ double PlayView::beside_scale_for(const MusicView& V) const {
   // the card's list is the same list, smaller: in the words' column, a size or two down
   // (the card's list has its own one-line rows, made for its column: they keep the card's type
   // size, the size of the artist under the title, as long as about 120 px of art fit beside it)
-  if (card_) return std::max(1.0, std::min(s_, std::floor(card_col_.w / 120.0 * 2) / 2));
+  if (card_) return std::max(1.0, std::min(s_, px_floor(card_col_.w / 120.0)));
   double col = V.frame == MusicFrame::Centre ? w_ / 2.0 - 2 * kMargin * s_ : scene_words_w(S, V);
   // the interface's own scale when the column has room for it, else a half step smaller
-  return std::min(s_, std::floor(col / 236.0 * 2) / 2);
+  return std::min(s_, px_floor(col / 236.0));
 }
 double PlayView::over_scale() const {
-  return std::max(1.0, std::min(s_, std::floor((w_ - 2 * kMargin * s_) / 236.0 * 2) / 2));
+  return std::max(1.0, std::min(s_, px_floor((w_ - 2 * kMargin * s_) / 236.0)));
 }
 double PlayView::scene_list_scale() const { return !card_ && list_over() ? over_scale() : beside_scale(); }
 // the list beside the cover: the card's column, or the words' column of the wide composition
@@ -5669,8 +6517,24 @@ static void draw_next_pill(Canvas& c, const std::string& label, double s) {
   c.resize(W, H);
   c.clear_transparent();
   draw_panel(c, 0, 0, W / s, H / s, s, {1}, p.tip_bg, 0.92, p.edge, 1.0);
-  c.bitmap(bmp("next-file"), 9 * (int)s, (H - 5 * (int)s) / 2 / (int)s * (int)s, s, p.dim);
+  c.bitmap(bmp("next-file"), 9 * (int)s, (H - 5 * (int)s) / 2 / div_px(s) * (int)s, s, p.dim);
   text(c, label, 22 * (int)s, (H - 12 * (int)s) / 2 + (int)s, s, p.fg);
+}
+
+std::string PlayView::online_label(size_t i) const {
+  if (i >= in.online.size()) return {};
+  const auto& v = in.online[i];
+  std::string label = v.label.empty() ? i18n::format(str::online_version, {{"n", std::to_string(v.number)}}) : v.label;
+  // still two alike (the same group too): the word for the deaf tells them apart
+  if (v.hearing) for (size_t j = 0; j < in.online.size(); ++j)
+    if (j != i && in.online[j].label == v.label && !v.label.empty()) { label += " \xc2\xb7 " + std::string(tr(str::online_hearing)); break; }
+  return label;
+}
+
+std::string PlayView::online_word(size_t i) const {
+  if (i >= in.online.size()) return {};
+  const int tag = in.online[i].tag;
+  return tag == 1 ? tr(str::online_your_file) : tag == 2 ? tr(str::online_most) : tag == 3 ? tr(str::online_ai) : "";
 }
 
 void PlayView::changed(double now) {
@@ -5762,16 +6626,25 @@ void PlayView::changed(double now) {
     ps+="|tracks:"+std::to_string(in.tracks_revision)+"|ch:"+std::to_string(in.chapters_revision);
     ps += "|look:" + std::to_string(in.music_look) + (in.music_mono ? "m" : "c") + (in.cover_tilt ? "t" : "s") + (in.chapters_on ? "c" : "n");  // the picture menu's choices, chapters
     // what the bar handed to "..." (and their state), the mini player and smoothing
-    ps += "|fold:" + std::to_string(overflow_) + (mini_ ? "M" : "") + (in.mini_player ? "P" : "") + (in.smooth_available ? "S" : "") + (in.smooth_motion ? "1" : "0") +
-          (in.loop ? "L" : "") + (in.loop_all ? "A" : "") + std::to_string(in.queue.size() > 1) + (in.fullscreen ? "F" : "");
+    ps += "|fold:" + std::to_string(overflow_) + (mini_ ? "M" : "") + (in.mini_player ? "P" : "") + (in.smooth_available ? "S" : "") + (in.smooth_motion ? "1" : "0") + (in.even_volume ? "E" : "e") + std::to_string(in.even_where) +
+          "|on:" + std::to_string(in.online_available) + std::to_string(in.online_auto) + std::to_string((int)in.online_state) +
+          [&] { std::string o; for (auto& v : in.online) o += v.label + (v.chosen ? "*" : "") + std::to_string(v.tag) + ","; return o; }() +
+          (in.loop ? "L" : "") + (in.loop_all ? "A" : "") + std::to_string(in.queue.size() > 1) + (in.fullscreen ? "F" : "") +
+          (in.auto_next ? "N" : "n");  // (1.5, 7/12: the phone turns auto-play on and off too; the switch in "a seguir" follows)
     if (panel_ == Panel::Volume || mini_) ps += "|vol:" + std::to_string((int)std::lround(in.volume)) + (in.muted ? "m" : "");
     if (panel_ == Panel::FileInfo) ps += "|info:" + std::to_string(in.file_info_revision);
-    if(panel_==Panel::Queue)ps+="|q:"+std::to_string(in.queue_revision)+(in.paused?"p":"r");
+    if(panel_==Panel::Queue)ps+="|q:"+std::to_string(in.queue_revision)+(in.paused?"p":"r")+std::to_string(in.queue_next_id);
     ps += "|up:" + in.update_label + (in.update_ready ? "!" : "") + "|" + in.update_reply;
     ps += "|lang:" + std::to_string(in.language) + ":" + std::to_string(i18n::revision());
     ps += "|sub:" + std::to_string(in.sub_selection.shown(in.sid));
     ps += "|ms:" + std::to_string(in.mini_sub_size);
     ps += "|sync:" + std::to_string(in.sub_sync_mode) + std::to_string(in.sub_sync_phase);
+    // (1.5, Biel 5/12: "o login não funcionou", "a animação do entrando está bugada") the account's
+    // answer was not in this list: the page stayed on "entrando…", its light stopped, and the
+    // refusal was never said (typing again cleared it before it showed). Its state, its wait, the
+    // name signed in, the day's limit and Caps Lock rebuild the page now
+    ps += "|acc:" + std::to_string((int)in.account_state) + ":" + std::to_string(in.account_wait_s) + ":" + in.account_name +
+          (in.online_limit ? "l" : "") + (in.caps_lock ? "C" : "");
     if (panel_ == Panel::SubMini && (!in.mini_player || card_ || in.fullscreen)) close_panel();
     if (panel_ == Panel::Queue && film_mini()) close_panel();  // (up next stays with the full player)  // (the mini player's own: it goes with it)
     if (panel_ == Panel::Chapters && mini_) close_panel();  // (the mini player's menu stays short: no long list over a small picture)
@@ -5791,8 +6664,10 @@ void PlayView::activity(double now) { last_activity_ = now; vis_.target = 1; sti
 int PlayView::cursor_kind() const {
   if (link_hot_ && music_link_.w > 0) return 1;
   if (fila_hot_ >= 0) return 1;
-  if (panel_ == Panel::About && phover_ >= 0 && phover_ < (int)rows_.size() && (rows_[phover_].k == RK::Credit || (rows_[phover_].k == RK::Contacts && ppart_ >= 0))) return 1;
-  if(panel_==Panel::Queue&&(queue_view_.dragging()||queue_view_.held()))return 3;
+  if ((panel_ == Panel::About || panel_ == Panel::Online || panel_ == Panel::Account) && phover_ >= 0 && phover_ < (int)rows_.size() && (rows_[phover_].k == RK::Credit || (rows_[phover_].k == RK::Contacts && ppart_ >= 0))) return 1;
+  // (the hand that grabs: only for a file's row held or dragged; a click on auto-play, "+ arquivos",
+  // the close or the scroll bar keeps the arrow. Biel, 6/12)
+  if(panel_==Panel::Queue&&(queue_view_.dragging()||queue_view_.held_row()))return 3;
   if(panel_==Panel::Queue&&queue_view_.over_grip())return 2;
   if (sub_drag_ || press_ == P_SUB) return 3;
   if (sub_hover_ && panel_ == Panel::None) return 2;
@@ -5950,9 +6825,23 @@ void PlayView::toast(const std::string& t, const char* icon, double now, bool ic
   toast_dirty_ = true;
   toast_btn_ = toast_hot_ = false;
   toast_btn_label_.clear();
-  toast_btn_undo_ = toast_sync_ = false;
+  toast_btn_undo_ = toast_sync_ = toast_online_ = toast_account_ = false;
   toast_resume_ = false;
+  toast_chapter_ = false;
   toast_hold_ = 1.1;
+}
+
+// (1.5) the sync's sign: listening (the stretches, not the whole film in the background) for 2 s
+// or more, its menu closed, not the mini player
+bool PlayView::sync_signal_on(double now) const {
+  return in.sub_sync_phase == 1 && in.sid > 0 && !in.audio_only && !in.mini_player && panel_ != Panel::CC &&
+         now - in.sub_sync_since >= kSyncSignalAfter;
+}
+
+void PlayView::sync_signal_end(double now) {
+  (void)now;
+  sync_signal_shown_ = false;
+  dock_dirty_ = true;  // (the button back to its own colour)
 }
 
 void PlayView::open_settings_over_home(const Rect& anchor, double now, bool beside, const Rect& column) {
@@ -6057,6 +6946,125 @@ void PlayView::chapter_step(int dir, double now) {
   std::string note = i18n::format(str::toast_chapter, {{"n", std::to_string(to + 1)}});
   if (!in.chapters[(size_t)to].title.empty()) note += " \xc2\xb7 " + in.chapters[(size_t)to].title;
   toast(note, nullptr, now);
+  toast_chapter_ = true;
+}
+
+// (1.5) the first time: a question, so the globe leads and no check mark; its button says yes
+// ── (1.5) the person's own OpenSubtitles account ──
+void PlayView::wipe_password() { sub_account::wipe(login_pass_); }
+
+int PlayView::password_length() const {
+  int n = 0;
+  for (unsigned char c : login_pass_) n += (c & 0xC0) != 0x80;
+  return n;
+}
+
+void PlayView::open_account(double now) {
+  if (panel_ == Panel::None) open_panel(Panel::CC, B_CC, now);  // (from the notice: the menu opens where it lives)
+  open_panel(Panel::Account, panel_btn_, now);
+}
+
+void PlayView::limit_notice(bool again, double now) {
+  toast(tr(again ? str::account_again : str::online_limit), "globe", now, false);
+  toast_btn_ = true;
+  toast_btn_label_ = tr(str::account_go);
+  toast_account_ = true;
+  toast_hold_ = 6;  // (time to read it and reach for it)
+}
+
+void PlayView::type_text(const std::string& utf8, double now) {
+  if (!typing() || in.account_state == PlayInput::AccountState::Working) return;  // (locked while signing in)
+  std::string& f = login_focus_ == 0 ? login_name_ : login_pass_;
+  const size_t cap = login_focus_ == 0 ? sub_account::kMaxName : sub_account::kMaxPassword;
+  // (Ctrl+A before: what is typed replaces the field)
+  if (login_all_) { if (login_focus_ == 1) wipe_password(); else f.clear(); login_all_ = false; }
+  // (1.5, 8/12) the password's room taken once, empty, for the longest it may be: it never grows, so
+  // no earlier copy of it is left in freed memory (nor in the string's own small buffer)
+  if (login_focus_ == 1 && f.empty() && f.capacity() < sub_account::kMaxPassword) f.reserve(sub_account::kMaxPassword);
+  // one line (a paste stops at its first line break), no control characters, whole characters only, capped
+  for (size_t i = 0; i < utf8.size();) {
+    const unsigned char c = (unsigned char)utf8[i];
+    if (c == '\r' || c == '\n') break;
+    size_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+    if (n == 0 || i + n > utf8.size()) { ++i; continue; }  // (a broken byte: skipped)
+    bool whole = true;
+    for (size_t k = 1; k < n; ++k) whole = whole && ((unsigned char)utf8[i + k] & 0xC0) == 0x80;
+    if (!whole) { ++i; continue; }
+    if ((n == 1 && (c < 0x20 || c == 0x7f)) || (n == 2 && c == 0xC2 && (unsigned char)utf8[i + 1] < 0xA0)) { i += n; continue; }
+    if (f.size() + n > cap) break;
+    f.append(utf8, i, n);
+    i += n;
+  }
+  if (in.account_state == PlayInput::AccountState::Refused || in.account_state == PlayInput::AccountState::Offline ||
+      in.account_state == PlayInput::AccountState::Busy || in.account_state == PlayInput::AccountState::Email)
+    in.account_state = PlayInput::AccountState::Idle;  // (typing again: the last try's word goes)
+  build_rows(); layout_rows(); panel_dirty_ = true;
+  activity(now);
+}
+
+void PlayView::type_key(const std::string& k, bool shift, double now) {
+  if (!typing()) return;
+  // (locked while signing in: only Esc, which leaves the page; the answer still comes)
+  if (in.account_state == PlayInput::AccountState::Working && k != "esc") return;
+  std::string& f = login_focus_ == 0 ? login_name_ : login_pass_;
+  if (k == "select-all") {
+    login_all_ = !f.empty();
+  } else if (login_all_ && (k == "back" || k == "ctrl-back" || k == "delete")) {
+    if (login_focus_ == 1) wipe_password();
+    else f.clear();
+    login_all_ = false;
+  } else if (k == "delete") {
+    // (the caret is always at the end: nothing after it to erase)
+  } else if (k == "back") {
+    size_t n = f.size();
+    while (n > 0 && ((unsigned char)f[n - 1] & 0xC0) == 0x80) --n;  // (a whole character)
+    if (n > 0) --n;
+    // (the password: its last character overwritten where it is, no copy of the rest)
+    if (login_focus_ == 1) for (size_t k = n; k < f.size(); ++k) ((volatile char*)f.data())[k] = 0;
+    f.resize(n);
+  } else if (k == "ctrl-back") {
+    if (login_focus_ == 1) wipe_password();
+    else f.clear();
+  } else if (k == "tab") {
+    (void)shift;  // (two fields: forward and back are the same)
+    login_focus_ = 1 - login_focus_;
+  } else if (k == "enter") {
+    if (login_focus_ == 0) login_focus_ = 1;
+    else if (!login_name_.empty() && !login_pass_.empty() && in.account_state != PlayInput::AccountState::Working &&
+             in.account_state != PlayInput::AccountState::Wait)
+      try_login();
+  } else if (k == "esc") {
+    open_panel(Panel::Online, panel_btn_, now);  // (the password wiped on the way out)
+    return;
+  }
+  if (k != "select-all") login_all_ = false;  // (any other key: the selection goes)
+  build_rows(); layout_rows(); panel_dirty_ = true;
+  activity(now);
+}
+
+void PlayView::try_login() { act(PA::AccountLogin); }
+
+void PlayView::take_login(std::string& name, std::string& password) {
+  sub_account::wipe(password);
+  name = login_name_;
+  sending_dots_ = password_length();  // (only how many: the dots stay while it signs in)
+  // (the light starts on the word's first letter: from the left edge it took a third of a second to
+  // show, and a quick answer only flashed a grey word)
+  login_since_ = last_now_ - 0.25 * kShimmer;
+  password.swap(login_pass_);  // (the one copy moves; the view's is empty from here on)
+  wipe_password();
+  in.account_state = PlayInput::AccountState::Working;
+  login_focus_ = 1;
+  login_all_ = false;
+  if (panel_ == Panel::Account) { build_rows(); layout_rows(); panel_dirty_ = true; }
+}
+
+void PlayView::online_ask(double now) {
+  toast(tr(str::online_ask), "globe", now, false);
+  toast_btn_ = true;
+  toast_btn_label_ = tr(str::online_ask_button);
+  toast_online_ = true;
+  toast_hold_ = 4;  // time to read it and reach for it (8 s stayed too long: Biel, 30/11)
 }
 
 void PlayView::toast_action(const std::string& t, const std::string& action, double now) {
@@ -6096,7 +7104,12 @@ double PlayView::delay_grow() const {
 
 // The sync line's word, clicked or Enter: "manual" turns to auto (and this film is lined up now),
 // "auto" to manual (the automatic leaves the subtitles alone from then on)
-void PlayView::toggle_sync_mode() {
+void PlayView::toggle_sync_mode(double now) {
+  // (1.5, 11/12) the row's coming and going counts from this click: the last frame's time could be
+  // seconds old (a paused film draws nothing), and the row came in at no height and stayed so
+  last_now_ = std::max(last_now_, now);
+  // (the menu keeps hanging over the bar: the delay's row grows it upwards, the switch going up a
+  // line with it. 11/12, Biel, on his PC: keeping the switch still grew the menu down over the bar)
   const int to = in.sub_sync_mode == 1 ? 0 : 1;
   act(PA::SubSyncMode, to);
   in.sub_sync_mode = to;
@@ -6270,6 +7283,14 @@ void PlayView::render_fila() {
   }
 }
 
+// The song's mini player's words (their top, at rest): centred in their room; taller than it (the
+// smallest cards), their foot comes down to 4 art px over the playback instead of kCardWordsAir
+int PlayView::card_words_at() const {
+  const int h = music_base_.h, room = card_words_h_;
+  if (h <= room) return card_words_y_ + (room - h) / 2;
+  return card_words_y_ + room + (int)std::lround((kCardWordsAir - 4) * s_) - h;
+}
+
 Rect PlayView::back_rect() const {
   // mirrors the window controls on the other side
   return {WindowChrome::kInset * s_, WindowChrome::kInset * s_ - 2 * s_, WindowChrome::kSize * s_, WindowChrome::kSize * s_};
@@ -6404,6 +7425,19 @@ bool PlayView::tick(double now, double dt) {
     place_target(x, y);
     if (std::fabs(px_.x - x) > 0.5 || std::fabs(py_.x - y) > 0.5) { px_.snap(x); py_.snap(y); }
   }
+  // the song's mini player: its block laid out again on words drawn at another height (a song, a
+  // window, a size), the controls gliding there and the words riding with them (1.5, 9/12)
+  if (card_ && cmode_ == 0 && (layout_card_words_ != card_words_px_ || layout_card_cap_ != card_cap_px_)) {
+    layout_dock();
+    if (!dragging_dock_) {
+      double tx, ty;
+      place_target(tx, ty);
+      if (vis_.v <= 0.01) { px_.snap(tx); py_.snap(ty); }
+      else { px_.target = tx; py_.target = ty; }
+    }
+    dock_dirty_ = true;
+    moving = true;
+  }
   if (!in.cover_scene && cov_hot_) pointer_left();
   moving |= cov_rx_.step(dt);
   moving |= cov_ry_.step(dt);
@@ -6498,7 +7532,7 @@ bool PlayView::tick(double now, double dt) {
     if ((panel_ == Panel::CC || panel_ == Panel::More || panel_ == Panel::Context || panel_ == Panel::Settings) && sw_.step(dt)) { panel_dirty_ = true; moving = true; }
     if (pic_page()) {
       settings_demo_track(now);
-      if (hints_entering_ || ((demo_ == D_SMOOTH || demo_ == D_TILT || demo_ == D_LOOK) && in.settings_examples && (!settings_compact_ || settings_side_))) moving = true;
+      if (hints_entering_ || ((demo_ == D_SMOOTH || demo_ == D_EVEN || demo_ == D_TILT || demo_ == D_LOOK) && in.settings_examples && (!settings_compact_ || settings_side_))) moving = true;
     }
     for (auto& r : rows_)
       if (r.k == RK::Toggle && r.id < (int)tsw_.size() && tsw_[r.id].step(dt)) { panel_dirty_ = true; moving = true; }
@@ -6595,6 +7629,36 @@ bool PlayView::tick(double now, double dt) {
     if (now - speed_roll_t0_ < kSpeedRoll + 0.02) { moving = true; dock_dirty_ = true; }
   }
   edit_.target = sub_drag_ ? 1 : 0;
+  // (1.5) a picture's slider pressed and moved, or held a moment: the rest steps aside (see pic_solo_)
+  if (pic_press_ && !pic_solo_ && now - pic_press_t_ > 0.22) { pic_solo_ = pic_solo_last_ = pic_press_; panel_dirty_ = true; }
+  solo_.target = pic_solo_ ? 1 : 0;
+  if (reduce_motion()) solo_.snap(solo_.target);
+  if (solo_.step(dt)) { moving = true; if (panel_ == Panel::Picture) panel_dirty_ = true; }
+  if (solo_.x <= 0 && !pic_solo_) pic_solo_last_ = 0;
+  {
+    // each handle rests on its step (a new film, the reset, a key: it glides there) unless the hand has it
+    const int held = panel_ == Panel::Picture && slider_row_ >= 0 && slider_row_ < (int)rows_.size() && pic_row(rows_[slider_row_].id)
+                         ? pic_which(rows_[slider_row_].id) : -1;
+    bool knob_moved = false;
+    for (int w = 0; w < 4; ++w) {
+      Spring& k = pic_knob_[w];
+      if (panel_ != Panel::Picture) { k.snap(in.picture.get(w)); pic_knob_live_[w] = false; continue; }
+      if (w != held) { k.target = in.picture.get(w); pic_knob_live_[w] = false; }
+      else if (!pic_knob_live_[w] && std::fabs(k.x - k.target) < 0.08) pic_knob_live_[w] = true;  // (caught up: it follows the hand exactly)
+      if (k.step(dt)) knob_moved = true;
+    }
+    if (knob_moved) moving = true;
+    if (panel_ == Panel::Picture)
+      for (auto& r : rows_)  // (the last step too: a spring that settles lands on its step and says it stopped)
+        if (pic_row(r.id) && r.value != pic_knob_[pic_which(r.id)].x) { r.value = pic_knob_[pic_which(r.id)].x; panel_dirty_ = true; }
+    cmp_k_.target = in.picture_compare && panel_ == Panel::Picture ? 1 : 0;
+    if (panel_ != Panel::Picture) cmp_k_.snap(cmp_k_.target);
+    if (cmp_k_.step(dt)) { moving = true; panel_dirty_ = true; }
+    // the header button's words wait under a still pointer, then fade in (see compose)
+    if (pic_tip_since_ >= 0 && now - pic_tip_since_ < tok::tip_delay + tok::tip_in + 0.05) moving = true;
+    // (7/12) "volume equilibrado"'s footnote coming in
+    if (panel_ == Panel::EvenVol && note_t0_ >= 0 && now - note_t0_ < 0.26) { moving = true; panel_dirty_ = true; }
+  }
   moving |= edit_.step(dt);
   moving |= pvis_.step(dt);
   moving |= prise_.step(dt);
@@ -6606,7 +7670,7 @@ bool PlayView::tick(double now, double dt) {
   }
   if ((toast_hot_ || (toast_over_ && toast_resume_)) && now - toast_t0_ > 0.14) toast_t0_ = now - 0.14;  // stays while the cursor is on it
   bool toast_live = !toast_text_.empty() && now - toast_t0_ < toast_hold_ + 0.5;
-  back_vis_.target = (vis_.target > 0 && iris_ == 0 && !sub_drag_) ? 1 : 0;
+  back_vis_.target = (vis_.target > 0 && iris_ == 0 && !sub_drag_ && !pic_solo_) ? 1 : 0;
   moving |= back_vis_.step(dt);
   {
     double v = hover_step(back_hov_, back_hot_ && back_vis_.target > 0, dt);
@@ -6661,11 +7725,28 @@ bool PlayView::tick(double now, double dt) {
   if (panel_ == Panel::CC && tick_t0_ >= 0) {
     if (now - tick_t0_ < kTickLen + 0.02) { panel_dirty_ = true; moving = true; } else tick_t0_ = -1;
   }
+  // (1.5) looking online: the light runs from when it started, while its menu or page shows it
+  if (in.online_state == PlayInput::OnlineState::Searching) { if (online_since_ < 0) online_since_ = now; }
+  else online_since_ = -1;
+  if ((panel_ == Panel::CC || panel_ == Panel::Online) && online_working()) { panel_dirty_ = true; moving = true; }
+  if (login_working()) { panel_dirty_ = true; moving = true; }  // (1.5, 5/12: "entrando…" runs its light)
+  if (sync_signal_on(now)) {
+    if (!sync_signal_shown_) dock_dirty_ = true;
+    sync_signal_shown_ = true;
+    if (vis_.v > 0 && !reduce_motion()) { dock_dirty_ = true; moving = true; }  // (the button's light, while the bar is in view)
+  } else if (sync_signal_shown_ && in.sub_sync_phase == 1) {
+    sync_signal_end(now);  // (the menu opened over it: the work shows there, and its answer too)
+  }
   if (panel_ == Panel::CC && !reduce_motion() && (in.sub_sync_phase == 1 || (tag_t0_ >= 0 && now - tag_t0_ < 1.5) || delay_moving)) {
     // listening, or the word changing: the light or the letters move on every frame (only while
     // the menu shows them)
     panel_dirty_ = true;
     moving = true;
+  }
+  // (1.5) the hand resting on the timeline while it drags: the exact frame under it
+  if (scrubbing_ && scrub_live_ && !in.audio_only && scrub_moved_at_ >= 0 && scrub_exact_sent_ != scrub_t_) {
+    if (now - scrub_moved_at_ >= kScrubRest) { scrub_exact_sent_ = scrub_t_; act(PA::SeekScrubExact, scrub_t_); }
+    else moving = true;  // (a frame more, to be here when it rests)
   }
   compose(now);
   if (pvis_.v <= 0 && panel_ == Panel::None) panel_base_.resize(0, 0);
@@ -6721,7 +7802,7 @@ void PlayView::activate(int b, double now) {
     case B_EXPAND: act(PA::MiniPlayer, 0); break;  // back to the full player
     case B_MINI: act(PA::MiniPlayer, 1); break;      // music: the song's card
     case B_SHUFFLE: in.shuffle = !in.shuffle; act(PA::Shuffle, in.shuffle ? 1 : 0); dock_state_valid_ = false; break;
-    case B_CC: if (panel_ == Panel::CC || panel_ == Panel::Style) close_panel(); else open_panel(Panel::CC, B_CC, now); break;
+    case B_CC: if (panel_ == Panel::CC || panel_ == Panel::Style || panel_ == Panel::Online) close_panel(); else open_panel(Panel::CC, B_CC, now); break;
     case B_AUDIO: if (panel_ == Panel::Audio || panel_ == Panel::AudioMix) close_panel(); else open_panel(Panel::Audio, B_AUDIO, now); break;
     case B_MORE: if (panel_ == Panel::More) close_panel(); else open_panel(Panel::More, B_MORE, now); break;
     default: break;
@@ -6762,6 +7843,16 @@ void PlayView::rehover(double now) {
   if (mx_ < 0 || kb_ || vis_.target <= 0 || viewport_transition_ || dragging() || panel_ == Panel::Queue ||
       toast_hot_ || skip_hot_ || back_hot_ || hover_ == B_TIMELINE)
     return;
+  // (1.5, 12/12) the back arrow too (Biel's PC: it took two clicks with the mouse resting on it).
+  // The move that brings the controls in lands on it while it is still away, so it was not hot;
+  // the controls left under the still hand, and the first click only brought them back. As it
+  // comes in under the pointer it is hot, and holds the controls as a hovered button does
+  if (hit_panel(mx_, my_, nullptr) == -1 && !toast_hit(mx_, my_, nullptr) && !skip_hit(mx_, my_) && back_hit(mx_, my_)) {
+    back_hot_ = true;
+    if (hover_ != B_NONE) { hover_ = B_NONE; dock_dirty_ = true; }
+    chrome.hot = WindowChrome::None;
+    return;
+  }
   const int pr = hit_panel(mx_, my_, nullptr);
   int b = pr == -1 ? hit_dock(mx_, my_) : B_NONE;
   if (b == B_TIMELINE) b = B_NONE;
@@ -6778,6 +7869,9 @@ void PlayView::pointer_left() {
   toast_over_ = false;  // (a notice the pointer left through the window's edge is not held by it)
   if (toast_hot_) { toast_hot_ = false; toast_dirty_ = true; }
   if (!scrubbing_) { hover_ = B_NONE; mx_ = my_ = -1; last_preview_req_ = -100; }
+  // (1.5, 13/12) the list's rows too: one stayed lit (with its "x") after the pointer left the
+  // window straight from it, and Delete then took that row
+  if (panel_ == Panel::Queue) { queue_view_.leave(); panel_dirty_ = true; }
 }
 
 // the bar under the pointer while it is dragged; with Shift held, its centre stays on the
@@ -6840,7 +7934,10 @@ void PlayView::mouse_move(int x, int y, double now) {
   if (kb_) { kb_ = false; focus_ = B_NONE; pfocus_ = -1; dock_dirty_ = panel_dirty_ = true; }
   activity(now);
   if(panel_==Panel::Queue) {
-    Rect r=panel_rect();queue_view_.move(x-r.x,y-r.y);panel_dirty_=true;
+    // (1.5, 12/12) the list draws again where it changes: a row dragged or its scrollbar held follow the
+    // pointer at once; a row's hover comes and goes in its own tick (QueueView::tick). Every move of
+    // the mouse anywhere in the window drew the whole list again (most of a frame over the bar at 4K)
+    Rect r=panel_rect();queue_view_.move(x-r.x,y-r.y);if(queue_view_.held()||queue_view_.dragging())panel_dirty_=true;
     if(queue_view_.held()||r.contains(x,y)) {hover_=B_NONE;chrome.hot=WindowChrome::None;return;}
   }
   if(cc_drag_) {
@@ -6855,13 +7952,19 @@ void PlayView::mouse_move(int x, int y, double now) {
   if (scrubbing_) {
     if (!scrub_live_ && std::abs(x - scrub_x0_) > 3 * s_) scrub_live_ = true;
     if (scrub_live_) {
+      last_now_ = std::max(last_now_, now);  // (the hand's speed is measured by it: seek_scrub)
       seek_scrub(x, false);
       if (!in.audio_only && std::fabs(scrub_t_ - last_preview_req_) > 0.0) { last_preview_req_ = scrub_t_; act(PA::Preview, scrub_t_); }
     }
     return;
   }
   if (vol_drag_) { set_volume_from(x); return; }
-  if (slider_row_ >= 0) { slider_set(slider_row_, x, true); return; }
+  if (slider_row_ >= 0) {
+    // (1.5) a picture's slider moved by two art px: the rest of the panel steps aside at once
+    if (pic_press_ && !pic_solo_ && std::abs(x - pic_press_x_) >= 2 * s_) { pic_solo_ = pic_solo_last_ = pic_press_; panel_dirty_ = true; }
+    slider_set(slider_row_, x, true);
+    return;
+  }
   if (press_ == P_VIDEO && free_dock_grab_ && std::abs(x - press_x_) + std::abs(y - press_y_) > 3 * s_) {
     pending_click_ = P_NONE;
     second_click_ = false;
@@ -6963,6 +8066,8 @@ void PlayView::mouse_down(int x, int y, double now) {
       if (next_toast_) act(on_btn ? PA::CancelNext : PA::NextEpisode);
       else if (toast_resume_) { if (on_btn) resume_from_start(now); }
       else if (on_btn && toast_sync_) { act(PA::SubSyncUndo); toast_alpha_ = 0; toast_text_.clear(); toast_dirty_ = true; }
+      else if (on_btn && toast_online_) { act(PA::OnlineAuto, 1); in.online_auto = true; toast_alpha_ = 0; toast_text_.clear(); toast_dirty_ = true; }
+      else if (on_btn && toast_account_) { toast_alpha_ = 0; toast_text_.clear(); toast_dirty_ = true; open_account(now); }
       else if (on_btn) act(PA::OpenFrameFolder);
       swallow_up_ = true;
       return;
@@ -6991,13 +8096,18 @@ void PlayView::mouse_down(int x, int y, double now) {
   if (pr == -2) return;
   int b = hit_dock(x, y);
   // music's list stays open under the playback (15/11): previous, next, play, the timeline and the
-  // volume act on it, and the list follows the song that comes, as the keys always did
+  // volume act on it, and the list follows the song that comes, as the keys always did. (1.5,
+  // 11/12) shuffle and repeat too: they change the list's "next", the thing to look at as they turn
+  // (1.5, 11/12) the window's own buttons (minimize, maximize, close, pin) act at the first click
+  // with a layer open, as in any window: the click only closed the layer (music's list stays)
+  const bool window_button = b == B_NONE && chrome.hit(x, y, w_) != WindowChrome::None;
   const bool list_stays = panel_ == Panel::Queue && music_list_ok() &&
-      (b == B_PREV || b == B_NEXT || b == B_PLAY || b == B_REW || b == B_FWD || b == B_TIMELINE || b == B_VOL || b == B_VOLBAR);
+      (b == B_PREV || b == B_NEXT || b == B_PLAY || b == B_REW || b == B_FWD || b == B_TIMELINE || b == B_VOL || b == B_VOLBAR ||
+       b == B_SHUFFLE || b == B_LOOP || window_button);
   if (panel_ != Panel::None && !list_stays && !(panel_ == Panel::Style && b == B_NONE && sub_hit(x, y))) {
     // another button of the bar: the layer closes and the button acts at once (its own panel
     // button just closes it). Anything else: the click only dismisses, no pause, no seek
-    bool other_button = b != B_NONE && b != B_DOCKBG && b != B_TIMELINE && b != B_VOLBAR && b != panel_btn_;
+    bool other_button = window_button || (b != B_NONE && b != B_DOCKBG && b != B_TIMELINE && b != B_VOLBAR && b != panel_btn_);
     close_panel();
     dock_dirty_ = true;
     if (!other_button) { swallow_up_ = true; return; }
@@ -7052,7 +8162,9 @@ void PlayView::mouse_down(int x, int y, double now) {
     case B_TIMELINE:
       if (hover_ != B_TIMELINE) begin_preview();
       hover_ = B_TIMELINE;
-      scrubbing_ = true; scrub_live_ = false; scrub_x0_ = x; scrub_sent_ = -1; seek_scrub(x, false);
+      scrubbing_ = true; scrub_live_ = false; scrub_x0_ = x; scrub_sent_ = -1;
+      scrub_moved_at_ = scrub_exact_sent_ = -1; scrub_speed_ = 0; scrub_prev_now_ = now; scrub_prev_x_ = x;
+      seek_scrub(x, false);
       if (!in.audio_only) { last_preview_req_ = scrub_t_; act(PA::Preview, scrub_t_); }
       break;
     case B_VOLBAR: vol_drag_ = true; set_volume_from(x); break;
@@ -7090,7 +8202,11 @@ void PlayView::mouse_up(int x, int y, double now) {
   if (fs_on_release_) { fs_on_release_ = false; act(PA::Fullscreen); return; }
   if (swallow_up_) { swallow_up_ = false; return; }
   if(cc_drag_) {cc_drag_=false;panel_dirty_=true;return;}
-  if(panel_==Panel::Queue) {
+  // (1.5, 12/12, Biel's video) music's list open: the release is the list's only when the press was
+  // (a row, its buttons). The timeline and the volume act with the list open (15/11): their release
+  // went to the list and the scrub was never let go, so the timeline took no click and its dot
+  // followed the bare mouse. Now they are let go below, as with the list closed
+  if(panel_==Panel::Queue&&(queue_view_.held()||!(scrubbing_||vol_drag_))) {
     Rect r=panel_rect();queue_event(queue_view_.up(x-r.x,y-r.y),now);panel_dirty_=true;return;
   }
   win_drag_ = false;
@@ -7106,11 +8222,14 @@ void PlayView::mouse_up(int x, int y, double now) {
       if (press_ == P_VIDEO && !music_scene && click_toggled_) {  // undo the first click's pause
         in.paused=click_was_paused_; act(PA::TogglePause,in.paused);
         morph_.target=in.paused?0:1; flash_t0_=-10; dock_dirty_=true;
+        // (1.5, 11/12) paused, the first click had played it a moment: the picture goes back to
+        // the frame it was on, not one or two further (Biel's PC)
+        if (click_was_paused_ && in.dur > 0) act(PA::SeekAbsExact, click_at_);
       }
       act(press_ == P_STRIP ? PA::WinMax : PA::Fullscreen);
       last_click_t_ = -10;
     } else {
-      click_was_paused_=in.paused;
+      click_was_paused_=in.paused; click_at_=in.time;
       // the click that brought an inactive window forward only wakes it; the next one pauses
       click_toggled_ = press_ == P_VIDEO && !music_scene && !activation_press_;
       if (click_toggled_) activate(B_PLAY,now);
@@ -7123,6 +8242,8 @@ void PlayView::mouse_up(int x, int y, double now) {
   if (scrubbing_) { seek_scrub(scrub_live_ ? x : scrub_x0_, true); scrubbing_ = false; dock_dirty_ = true; }
   if (vol_drag_) { vol_drag_ = false; dock_dirty_ = true; }
   if (slider_row_ >= 0) { slider_set(slider_row_, x, false); slider_row_ = -1; panel_dirty_ = true; }
+  if (pic_solo_ || pic_press_) { pic_solo_ = 0; pic_press_ = 0; panel_dirty_ = true; }  // (1.5) the whole panel back
+  if (in.picture_compare) { in.picture_compare = false; act(PA::PictureCompare, 0); panel_dirty_ = true; }
   if (sub_drag_) {
     sub_drag_ = false;
     // settle softly on the nearest guide if close, else stay where released
@@ -7164,6 +8285,26 @@ void PlayView::mouse_up(int x, int y, double now) {
   }
 }
 
+void PlayView::drop_gesture(double now) {
+  close_on_release_ = expand_on_release_ = fs_on_release_ = swallow_up_ = false;
+  press_ = P_NONE; second_click_ = false;
+  if (scrubbing_) { scrubbing_ = scrub_live_ = false; dock_dirty_ = true; }
+  if (!dragging()) return;
+  if (panel_ == Panel::Queue) {  // (its own release is the list's: the list lets go of what it held)
+    cancel_queue_gesture();
+    vol_drag_ = dragging_dock_ = drag_pending_ = sub_drag_ = win_drag_ = false;
+    slider_row_ = -1; dock_dirty_ = true;
+    return;
+  }
+  mouse_up(std::max(0, mx_), std::max(0, my_), now);
+}
+
+void PlayView::release_lost(double now) {
+  if (!dragging()) return;
+  if (panel_ == Panel::Queue && queue_view_.held()) { cancel_queue_gesture(); return; }
+  mouse_up(std::max(0, mx_), std::max(0, my_), now);
+}
+
 void PlayView::right_click(int x, int y, double now) {
   pending_click_ = P_NONE;
   second_click_ = false;
@@ -7175,12 +8316,22 @@ void PlayView::right_click(int x, int y, double now) {
     dock_dirty_ = true;
     return;
   }
-  if (panel_ != Panel::None) { close_panel(); return; }  // outside click: only dismisses
   // the bar is a control surface: a right click on it means nothing (the menu belongs to the picture)
-  if (vis_.v > 0.5 && dock_rect().contains(x, y)) return;
+  const bool on_bar = vis_.v > 0.5 && dock_rect().contains(x, y);
   // the mini player is a quick look: no menu on the picture (back to full size has the corner's
   // arrow, Esc and Ctrl+M; the rest is the full player's)
-  if (in.mini_player && !in.fullscreen) return;
+  const bool no_menu = on_bar || (in.mini_player && !in.fullscreen);
+  if (panel_ != Panel::None) {
+    // (1.5, 12/12) a right click on the picture with a menu open opens the picture's menu at once, as
+    // in Windows: it only closed the open one, and the menu came at the second click (Biel's PC, Esc
+    // from "atalhos" back to "sobre o Cue", then a right click). On the menu itself, on the bar,
+    // with music's list open, or over this same menu (a second right click), it still only closes
+    const bool on_menu = pvis_.v > 0 && panel_rect().contains(x, y);
+    const bool only_close = on_menu || no_menu || panel_ == Panel::Queue || panel_ == Panel::Context;
+    close_panel();
+    if (only_close) return;
+  }
+  if (no_menu) return;
   ctx_x_ = x;
   ctx_y_ = y;
   open_panel(Panel::Context, B_NONE, now);
@@ -7206,6 +8357,47 @@ void PlayView::wheel(double dir, double now) {
   if (mini_ || vol_folded_) flash_volume(v, now);
 }
 
+// (1.5) a light running through words at work, again and again (the sync's, 24/11, and now the
+// look online's): each letter brighter as the light passes it
+int PlayView::pass_marks_w() const {
+  int w = 9 + 3 + 2;               // the eye and its air
+  if (in.caps_lock) w += 7 + 4;    // Caps Lock before it
+  return w;
+}
+
+void PlayView::set_caps_lock(bool on, double now) {
+  if (on == in.caps_lock) return;
+  in.caps_lock = on;
+  if (panel_ != Panel::Account) return;
+  build_rows(); layout_rows(); panel_dirty_ = true;
+  changed(now);
+}
+
+void PlayView::shimmer_text(Canvas& c, const std::string& label, int x, int y, double s, double since, Rgb base) {
+  const Palette& p = P();
+  const double u = std::fmod(std::max(0.0, last_now_ - since), kShimmer) / kShimmer * 1.8 - 0.4;
+  const int lw = std::max(1, text_w(label, s));
+  size_t i = 0;
+  while (i < label.size()) {
+    const size_t from = i;
+    next_cp(label, i);
+    const std::string ch = label.substr(from, i - from);
+    const int cx = x + text_w(label.substr(0, from), s);
+    const double d = ((cx + text_w(ch, s) / 2.0 - x) / lw - u) / 0.22;
+    text(c, ch, cx, y, s, mix(base, mix(p.fg, state_ink(), 0.6), 0.35 + 0.65 * std::exp(-d * d)));
+  }
+}
+
+// (1.5) "volume equilibrado": one switch, like YouTube's "stable volume". Where it acts is the
+// person's (7/12, Biel): beside the switch, the choice in a word ("smart" by default: films of 10
+// minutes or more, never music) with an arrow into its page. On a file outside that choice it
+// still answers. The word is always the choice's, whatever plays (Biel, 7/12: a clip said "só em
+// filmes" where "smart" was; what smart does is said on its page)
+void PlayView::even_row(Row* ev) {
+  ev->checked = in.even_volume; ev->icon = "level";
+  ev->tag = tr(kEvenWhereShort[(int)even_where_of(in.even_where)]);
+}
+
 void PlayView::seek_scrub(int x, bool final) {
   scrub_t_ = time_at(x);
   // Audio keeps playing/drawing while the hand chooses a new point. Repeated
@@ -7215,7 +8407,23 @@ void PlayView::seek_scrub(int x, bool final) {
   // Keyframe previews start only once the hand really drags (more than 3 px), and only when the
   // point moved, so a still press or the jitter of a click never asks for one.
   if (final) act(PA::SeekAbsExact, scrub_t_);
-  else if (!in.audio_only && scrub_live_ && scrub_t_ != scrub_sent_) { scrub_sent_ = scrub_t_; act(PA::SeekAbs, scrub_t_); }
+  else if (!in.audio_only && scrub_live_ && scrub_t_ != scrub_sent_) {
+    // (1.5) how fast the hand goes through the film: fast, the keyframe nearest (quick, a little
+    // off); slow, the exact frame (it was all keyframes: the picture hopped between them, behind
+    // or ahead of the hand). Resting, the exact one comes in tick
+    const double now = last_now_;
+    const double dt = now - scrub_prev_now_;
+    const double px = std::abs(x - scrub_prev_x_) / std::max(1.0, (double)s_);
+    if (dt > 0 && dt < 0.5) scrub_speed_ = 0.5 * scrub_speed_ + 0.5 * px / dt;
+    else if (dt >= 0.5) scrub_speed_ = 0;  // (after a pause: a slow start)
+    else scrub_speed_ = kScrubExactSpeed * 2;  // (the first move: as fast until it is known)
+    scrub_prev_x_ = x;
+    scrub_prev_now_ = now;
+    scrub_moved_at_ = now;
+    scrub_sent_ = scrub_t_;
+    if (scrub_speed_ < kScrubExactSpeed) { scrub_exact_sent_ = scrub_t_; act(PA::SeekScrubExact, scrub_t_); }
+    else act(PA::SeekAbs, scrub_t_);
+  }
   dock_dirty_ = true;
 }
 
@@ -7234,8 +8442,8 @@ void PlayView::set_volume_from(int x) {
 }
 
 void PlayView::open_panel_for_preview(int which, double now) {
-  Panel pn = which == 0 ? Panel::CC : which == 1 ? Panel::Style : which == 2 ? Panel::Audio : which == 4 ? Panel::Speed : which == 5 ? Panel::About : which == 6 ? Panel::FileInfo : which == 7 ? Panel::Language : which == 8 ? Panel::Context : which == 9 ? Panel::AudioMix : which == 10 ? Panel::Queue : which == 11 ? Panel::Settings : Panel::More;
-  int btn = which == 2 ? B_AUDIO : (which == 3 || which == 7 || which == 11) ? B_MORE : which == 4 ? B_SPEED : which == 8 ? B_NONE : which == 10 ? B_QUEUE : B_CC;
+  Panel pn = which == 0 ? Panel::CC : which == 1 ? Panel::Style : which == 2 ? Panel::Audio : which == 4 ? Panel::Speed : which == 5 ? Panel::About : which == 6 ? Panel::FileInfo : which == 7 ? Panel::Language : which == 8 ? Panel::Context : which == 9 ? Panel::AudioMix : which == 10 ? Panel::Queue : which == 11 ? Panel::Settings : which == 13 ? Panel::Online : which == 14 ? Panel::Account : which == 15 ? Panel::Picture : which == 16 ? Panel::EvenVol : Panel::More;  // (12, as 3: "...", as before 1.5; the online page took 12 for a while and the tests meant for "..." saw it instead)
+  int btn = which == 2 ? B_AUDIO : (which == 3 || which == 7 || which == 11 || which == 15 || which == 16) ? B_MORE : which == 4 ? B_SPEED : which == 8 ? B_NONE : which == 10 ? B_QUEUE : B_CC;
   activity(now);
   open_panel(pn, btn, now);
 }
@@ -7253,6 +8461,8 @@ const std::vector<KeyGroup>& key_groups() {
       {str::keys_playback, {{str::keys_play_pause, {"@space"}},
                             {str::keys_seek, {"\xe2\x86\x90", "\xe2\x86\x92"}},
                             {str::keys_seek_long, {"@shift", "\xe2\x86\x90", "\xe2\x86\x92"}},
+                            {str::keys_seek_fine, {"@ctrl", "\xe2\x86\x90", "\xe2\x86\x92"}},
+                            {str::keys_frame, {",", "."}},
                             {str::keys_seek_percent, {"0-9"}},
                             {str::keys_chapters, {"@pgup", "@pgdn"}},
                             {str::keys_skip, {"@enter"}},
@@ -7291,14 +8501,31 @@ std::string key_name(const char* cap) {
 
 int PlayView::key_cap_w(const std::string& cap) { return std::max(11, text_w(cap, 1) + 6); }
 
+bool PlayView::keys_fit_now() {
+  std::vector<Row> kept;
+  kept.swap(rows_);
+  build_keys();
+  rows_.swap(kept);
+  return keys_fit_;
+}
+
 void PlayView::build_keys() {
   auto& g = key_groups();
   using Half = Row::KeyHalf;
+  // (1.5, 8/12) a song: only the keys a song answers (no frames, no "0-9", no skipping an opening,
+  // no subtitles), not a sheet of keys that do nothing there
+  auto video_only = [&](const KeyGroup& grp, const KeyEntry* e) {
+    if (!in.audio_only) return false;
+    if (grp.title == str::keys_subtitles) return true;
+    return e && (e->label == str::keys_frame || e->label == str::keys_seek_percent || e->label == str::keys_skip);
+  };
   auto lines = [&](size_t from, size_t to, bool titles = true) {
     std::vector<Half> out;
     for (size_t i = from; i < to; ++i) {
+      if (video_only(g[i], nullptr)) continue;
       if (titles) out.push_back({tr(g[i].title), {}, true});
       for (auto& e : g[i].entries) {
+        if (video_only(g[i], &e)) continue;
         Half h{tr(e.label), {}, false};
         for (auto* c : e.caps) h.caps.push_back(key_name(c));
         out.push_back(h);
@@ -7328,7 +8555,12 @@ void PlayView::build_keys() {
     for (auto& x : col) h += compact ? (x.section ? 13 : 11) : (x.section ? 17 : 13);
     return h;
   };
-  const int room_h = h_ - (in.fullscreen ? 8 * (int)s_ : chrome_room()) - 8 * (int)s_;
+  // (1.5, 8/12) the room it has: under the window's buttons (the back arrow, in full screen) and
+  // above the bar, which "?" brings up with it. It was the whole window's height: on a notebook the
+  // sheet covered the bar's top in five languages, and in a half window much more
+  const Rect bar = dock_rect();
+  const int bottom = bar.h > 0 && bar.cy() > h_ / 2 && !in.mini_player ? bar.y - (int)std::lround(8 * s_) : h_ - (int)std::lround(8 * s_);
+  const int room_h = bottom - keys_top();
   bool done = false;
   for (double sc = panel_s(); sc >= 1 && !done; sc -= 0.5) {
     for (int cols : {2, 1}) {
@@ -7344,6 +8576,7 @@ void PlayView::build_keys() {
       if (done) break;
     }
   }
+  keys_fit_ = true;
   if (!done) {
     // the smallest window at the smallest size: two narrow columns (long names shortened, every
     // key kept), and without the groups' names if even that is too tall
@@ -7356,6 +8589,9 @@ void PlayView::build_keys() {
       const size_t half = (every.size() + 1) / 2;
       a.assign(every.begin(), every.begin() + (long)half);
       b.assign(every.begin() + (long)half, every.end());
+      // (1.5, QA) even so taller than the window (a song's strip at its lowest, 96 px at 100%):
+      // it would run off the window's foot
+      keys_fit_ = 8 + 18 + std::max(tall(a, true), tall(b, true)) <= h_ - keys_top();
     }
   }
   R(RK::CloseHeader, R_DISMISS, tr(str::keys_title));
@@ -7391,7 +8627,9 @@ void PlayView::key(const std::string& k, bool shift, bool ctrl, double now) {
   if (k == "?" && in.mini_player) return;  // the mini player: no sheet over a small picture
   if (k == "?") {  // the shortcut sheet, from anywhere in playback; ? again closes it
     activity(now);
-    if (panel_ == Panel::Keys) close_panel(); else open_panel(Panel::Keys, B_NONE, now);
+    if (panel_ == Panel::Keys) close_panel();
+    else if (!keys_fit_now()) toast(tr(str::keys_window_small), nullptr, now);  // (1.5, QA: never a sheet cut at the window's foot)
+    else open_panel(Panel::Keys, B_NONE, now);
     return;
   }
   if (k == "esc" && panel_ == Panel::CC && in.sub_sync_phase == 1) {
@@ -7403,8 +8641,10 @@ void PlayView::key(const std::string& k, bool shift, bool ctrl, double now) {
     if (panel_ == Panel::Keys && panel_btn_ == B_MORE) open_panel(Panel::About, B_MORE, now);
     else if ((panel_ == Panel::Language && lang_from_settings_) || panel_ == Panel::About || settings_page()) open_panel(Panel::Settings, panel_btn_, now);
     else if (panel_ == Panel::Settings && anchored_) close_panel();
-    else if (panel_ == Panel::Language || panel_ == Panel::Settings || panel_ == Panel::Chapters) open_panel(Panel::More, B_MORE, now);
-    else if (panel_ == Panel::Style) open_panel(Panel::CC, panel_btn_, now);
+    else if (panel_ == Panel::Language || panel_ == Panel::Settings || panel_ == Panel::Chapters || panel_ == Panel::Picture) open_panel(Panel::More, B_MORE, now);
+    else if (panel_ == Panel::EvenVol) open_panel(even_from_, panel_btn_, now);
+    else if (panel_ == Panel::Style || panel_ == Panel::Online) open_panel(Panel::CC, panel_btn_, now);
+    else if (panel_ == Panel::Account) open_panel(Panel::Online, panel_btn_, now);
     else if (panel_ == Panel::AudioMix) open_panel(Panel::Audio, panel_btn_, now);
     else if (panel_ == Panel::Speed && panel_btn_ == B_MORE) open_panel(Panel::More, panel_btn_, now);
     else if (panel_ != Panel::None) close_panel();
@@ -7511,9 +8751,17 @@ void PlayView::key(const std::string& k, bool shift, bool ctrl, double now) {
   if (k == "left" || k == "right") {
     int dir = k == "right" ? 1 : -1;
     if (kb_ && focus_ == B_VOL) { act(PA::Volume, std::clamp(in.volume + 5 * dir, 0.0, kVolMax)); return; }
-    int sec = shift ? 30 : 5;
+    // (1.5, a request Biel passed on 5/12: "no shortcut for tiny seek steps") Ctrl: one second
+    int sec = ctrl ? 1 : shift ? 30 : 5;
     act(PA::SeekRel, dir * sec);
     flash_seek(dir * sec, now);  // (16/11: also with the bar in view; Biel: the keys' sign did not show)
+    return;
+  }
+  // (1.5) , and . : one frame back or on, paused (as YouTube and mpv); a song has no frames
+  if ((k == "," || k == ".") && !ctrl && !in.audio_only) {
+    act(PA::FrameStep, k == "." ? 1 : -1);
+    if (!in.paused) { in.paused = true; morph_.target = 0; }
+    activity(now);
     return;
   }
   if (k == "[" || k == "]" || k == "\\") {
@@ -7540,7 +8788,9 @@ void PlayView::key(const std::string& k, bool shift, bool ctrl, double now) {
   if ((k == "p" || k == "mediaprev") && !ctrl && in.queue_active && in.has_prev) { act(PA::PreviousInQueue); return; }
   if (k == "l") { toggle_loop(now); return; }
   if (k == "f") { act(PA::Fullscreen); return; }
-  if (k == "s") { act(PA::SubVisible, in.sub_visible ? 0 : 1); return; }
+  // (1.5, QA) as the menu's switch shows it: on only with a track on and shown (with "none" chosen,
+  // S turned "off" what was already off, and only a second S turned them on)
+  if (k == "s") { act(PA::SubVisible, in.sid != 0 && in.sub_visible ? 0 : 1); return; }
   if (k == "z") { act(PA::SubDelay, -0.1); return; }
   if (k == "x") { act(PA::SubDelay, 0.1); return; }
   if (k == "a" && !ctrl && !in.audio_only) { act(PA::SubSyncNow); return; }  // this film's subtitle, now
@@ -7563,6 +8813,7 @@ void PlayView::queue_event(QueueView::Event event,double now) {
     }
     case A::Remove:act(PA::QueueRemove,0,event.id);break;
     case A::Move:act(PA::QueueReorder,event.index,event.id);break;
+    case A::AutoPlay:in.auto_next=!in.auto_next;act(PA::AutoNext,in.auto_next?1:0);break;
     case A::None:break;
   }
 }

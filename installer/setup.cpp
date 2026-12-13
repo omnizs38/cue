@@ -11,11 +11,13 @@
 // update itself later without one. Everything Cue writes outside its folder is listed here
 // so the uninstaller can take it back out.
 #include <windows.h>
-#include <dwmapi.h>
+#include <dwmapi.h>  // (types only: dwmapi.dll is loaded from System32 when used, see apply_frame)
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <windowsx.h>
+#include <aclapi.h>
+#include <sddl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -37,6 +39,7 @@
 #include "lzma/LzmaDec.h"
 #include "payload.h"
 #include "file_transaction.h"
+#include "folder_access.h"
 #include "setup_ui.h"
 
 namespace fs = std::filesystem;
@@ -78,6 +81,64 @@ bool is_elevated() {
   bool r = GetTokenInformation(tok, TokenElevation, &e, sizeof e, &len) && e.TokenIsElevated;
   CloseHandle(tok);
   return r;
+}
+// (1.5, security; folder_access.h) the Cue folder's own permissions: the person installing it,
+// SYSTEM and Administrators may change it, every other user may only read and run it. Only on a
+// folder named Cue or one made just now for it; a failure leaves the folder as it was (the install
+// goes on)
+bool protect_cue_folder(const std::wstring& dir, bool made_now) {
+  if (!folder_access::should_protect(dir, made_now)) return false;
+  HANDLE tok = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+  std::wstring sid;
+  bool mine = made_now;
+  DWORD len = 0;
+  GetTokenInformation(tok, TokenUser, nullptr, 0, &len);
+  std::vector<BYTE> buf(len ? len : 1);
+  if (len && GetTokenInformation(tok, TokenUser, buf.data(), len, &len)) {
+    PSID me = reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid;
+    LPWSTR text = nullptr;
+    if (ConvertSidToStringSidW(me, &text)) {
+      sid = text;
+      LocalFree(text);
+    }
+    // (an existing Cue folder: only one this account made. Another account's older C:\Cue, which
+    // the drive's permissions let it install over, is left as it was: taking it over would lock
+    // its owner out of their own updates)
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR osd = nullptr;
+    if (!mine && GetNamedSecurityInfoW(dir.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr,
+                                       &osd) == ERROR_SUCCESS) {
+      mine = owner && EqualSid(owner, me);
+      LocalFree(osd);
+    }
+  }
+  CloseHandle(tok);
+  if (!mine) return false;
+  const std::wstring sddl = folder_access::sddl_for(sid);
+  if (sddl.empty()) return false;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) return false;
+  BOOL present = FALSE, defaulted = FALSE;
+  PACL dacl = nullptr;
+  bool ok = GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present && dacl;
+  // (the folder and, inherited from it, every file and folder inside: SetNamedSecurityInfo carries it down)
+  if (ok)
+    ok = SetNamedSecurityInfoW(const_cast<LPWSTR>(dir.c_str()), SE_FILE_OBJECT,
+                               DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl,
+                               nullptr) == ERROR_SUCCESS;
+  LocalFree(sd);
+  return ok;
+}
+// (1.5) may this account write in this folder? (a folder not there yet: yes, it would be made)
+bool writable_folder(const std::wstring& dir) {
+  const DWORD a = GetFileAttributesW(dir.c_str());
+  if (a == INVALID_FILE_ATTRIBUTES) return true;
+  if (!(a & FILE_ATTRIBUTE_DIRECTORY)) return false;
+  HANDLE f = CreateFileW((dir + L"\\.cue-write-test").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  CloseHandle(f);
+  return true;
 }
 std::wstring reg_read(HKEY root, const std::wstring& key, const wchar_t* name) {
   wchar_t v[MAX_PATH * 4]{};
@@ -322,6 +383,7 @@ void install(Job& job) {
 
   // the folder, and whether we may write there
   int r = SHCreateDirectoryExW(nullptr, job.dir.c_str(), nullptr);
+  const bool made_now = r == ERROR_SUCCESS;  // (a new folder: Cue's own, whatever its name)
   if (r != ERROR_SUCCESS && r != ERROR_ALREADY_EXISTS && r != ERROR_FILE_EXISTS) {
     if (r == ERROR_ACCESS_DENIED && !is_elevated()) { job.result = 3; done(); return; }
     job.fail(i18n::format(str::setup_mkdir_failed, {{"code", std::to_string(r)}}));
@@ -340,6 +402,9 @@ void install(Job& job) {
     }
     CloseHandle(f);
   }
+  // (1.5, security) only this person may change what is in it from now on: a new install, and an
+  // update of an older one (C:\Cue took the drive's permissions, where every user may add files)
+  protect_cue_folder(job.dir, made_now);
 
   // read and unpack the archive (0 .. 55%)
   job.say(tr(str::setup_opening));
@@ -746,16 +811,27 @@ std::string key_name(WPARAM vk) {
   }
 }
 
+// (1.5, security) dwmapi.dll is not one of Windows' KnownDLLs: imported, the loader would look for
+// it first beside the installer (the Downloads folder) before anything here runs, and a dwmapi.dll
+// left there by a web page would run inside the installer. It is loaded from System32 only, when
+// the window first needs it; the installer imports only KnownDLLs (tools/check_imports.py)
 void apply_frame(HWND h) {
+  using SetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+  using Extend = HRESULT(WINAPI*)(HWND, const MARGINS*);
+  static HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!dwm) return;  // (the plain frame of Windows)
+  auto set_attr = reinterpret_cast<SetAttr>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
+  auto extend = reinterpret_cast<Extend>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmExtendFrameIntoClientArea")));
+  if (!set_attr || !extend) return;
   BOOL dark = TRUE;
-  DwmSetWindowAttribute(h, 20, &dark, sizeof dark);
+  set_attr(h, 20, &dark, sizeof dark);
   DWORD corner = 2;  // round
-  DwmSetWindowAttribute(h, 33, &corner, sizeof corner);
+  set_attr(h, 33, &corner, sizeof corner);
   COLORREF edge = RGB(35, 35, 35), cap = RGB(3, 3, 3);
-  DwmSetWindowAttribute(h, 34, &edge, sizeof edge);
-  DwmSetWindowAttribute(h, 35, &cap, sizeof cap);
+  set_attr(h, 34, &edge, sizeof edge);
+  set_attr(h, 35, &cap, sizeof cap);
   MARGINS m{1, 1, 1, 1};
-  DwmExtendFrameIntoClientArea(h, &m);
+  extend(h, &m);
 }
 
 LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -905,6 +981,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   wchar_t drive[MAX_PATH] = L"C:";
   if (!GetEnvironmentVariableW(L"SystemDrive", drive, MAX_PATH)) wcscpy(drive, L"C:");
   std::wstring default_dir = std::wstring(drive) + L"\\Cue";
+  // (1.5, security) C:\Cue is now its installer's own (folder_access.h): another account of the same
+  // PC, installing for itself, gets its own Cue in its own private folder (the per-user programs
+  // folder, %LOCALAPPDATA%\Programs\Cue) instead of Windows asking for an administrator to change
+  // someone else's. Only when this account never installed Cue and C:\Cue is not its to write
+  if (dir_arg.empty() && registered.empty() && !writable_folder(default_dir)) {
+    PWSTR programs = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_UserProgramFiles, KF_FLAG_CREATE, nullptr, &programs)) && programs) {
+      default_dir = std::wstring(programs) + L"\\Cue";
+    }
+    CoTaskMemFree(programs);
+  }
   ui.job.dir = !dir_arg.empty() ? dir_arg : !registered.empty() ? registered : default_dir;
   while (!ui.job.dir.empty() && (ui.job.dir.back() == L'\\' || ui.job.dir.back() == L'/')) ui.job.dir.pop_back();
 
@@ -953,7 +1040,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     GetMonitorInfoW(mon, &mi);
     UINT mdpi = 96, dy = 96;
     using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-    if (HMODULE sh = LoadLibraryW(L"shcore.dll"))
+    if (HMODULE sh = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
       if (auto fn = reinterpret_cast<GetDpiForMonitorFn>(reinterpret_cast<void*>(GetProcAddress(sh, "GetDpiForMonitor"))))
         fn(mon, 0, &mdpi, &dy);
     ui.dpi = mdpi;
@@ -1015,10 +1102,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   }
   // a temporary uninstaller copy removes itself once it has closed
   if (temp_copy) {
-    std::wstring cmd = L"cmd.exe /c ping 127.0.0.1 -n 3 > nul & del /f /q \"" + ui.job.self + L"\"";
+    // (1.5, security) Windows' own cmd.exe, by its full path: a bare "cmd.exe" is looked for first
+    // beside this copy, in the temporary folder, where anything could have left one
+    wchar_t sys[MAX_PATH] = L"";
+    const UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+    const std::wstring shell = (n > 0 && n < MAX_PATH ? std::wstring(sys, n) : std::wstring(L"C:\\Windows\\System32")) + L"\\cmd.exe";
+    std::wstring cmd = L"\"" + shell + L"\" /c ping 127.0.0.1 -n 3 > nul & del /f /q \"" + ui.job.self + L"\"";
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    // (and run from System32: cmd looks for "ping" in its current folder before the PATH)
+    const std::wstring sys_dir = n > 0 && n < MAX_PATH ? std::wstring(sys, n) : std::wstring(L"C:\\Windows\\System32");
+    if (CreateProcessW(shell.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, sys_dir.c_str(), &si, &pi)) {
       CloseHandle(pi.hThread);
       CloseHandle(pi.hProcess);
     }

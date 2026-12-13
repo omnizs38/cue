@@ -57,6 +57,29 @@ int main(int argc, char** argv) {
     { int nc = rng() % 4 == 0 ? 0 : (int)(rng() % 140); double t = rng() % 3 == 0 ? weird() : 0;
       for (int i = 0; i < nc; ++i) { if (std::isfinite(t)) p.in.chapters.push_back({std::max(0.0, t), rng() % 5 == 0 ? std::string() : name()}); t += rng() % 6 == 0 ? 0.0 : std::uniform_real_distribution<double>(0, 400)(rng); }
       p.in.chapters_revision = 1; }
+    // (1.5) subtitles found online, the account, the sync at work
+    auto online_inputs = [&] {
+      p.in.online_available = rng() % 3 != 0;
+      p.in.online_auto = rng() % 2;
+      p.in.online_state = (PlayInput::OnlineState)(rng() % 7);
+      p.in.online.clear();
+      const int nv = rng() % 4 == 0 ? 0 : (int)(rng() % 14);
+      for (int i = 0; i < nv; ++i) {
+        PlayInput::OnlineVersion v;
+        v.label = rng() % 3 ? name() : std::string();
+        v.number = (int)(rng() % 20) - 2;
+        v.tag = (int)(rng() % 6) - 1;
+        v.hearing = rng() % 4 == 0;
+        v.chosen = rng() % 5 == 0;
+        p.in.online.push_back(v);
+      }
+      p.in.account_name = rng() % 2 ? name() : std::string();
+      p.in.online_limit = rng() % 4 == 0;
+      p.in.account_state = (PlayInput::AccountState)(rng() % 7);
+      p.in.account_wait_s = rng() % 5 == 0 ? (int)(rng() % 100000) - 5 : (int)(rng() % 300);
+      p.in.sub_sync_phase = (int)(rng() % 5) - 1;
+    };
+    online_inputs();
     p.resize(z[0], z[1], sc);
     double t = 1; p.reset(t); p.changed(t);
     for (int step = 0; step < 400; ++step) {
@@ -69,11 +92,23 @@ int main(int argc, char** argv) {
         case 5: p.right_click(x, y, t); break;
         case 6: p.wheel((rng()%2)?1:-1, t); break;
         case 7: p.key(keys[rng() % (sizeof keys / sizeof *keys)], rng()%4==0, rng()%5==0, t); break;
-        case 8: if (rng() % 4 == 0) p.open_panel(PlayView::Panel::Chapters, PlayView::B_MORE, t); else p.open_panel_for_preview((int)(rng() % 12), t); break;
+        case 8: if (rng() % 4 == 0) p.open_panel(PlayView::Panel::Chapters, PlayView::B_MORE, t); else p.open_panel_for_preview((int)(rng() % 15), t); break;
         case 9: p.in.time = weird(); p.changed(t); break;
         case 10: if (rng()%20==0) { auto z2 = sizes[rng() % 9]; p.resize(z2[0], z2[1], sc); z = z2; } break;
         case 11: if (rng()%10==0) { p.in.dur = weird(); p.changed(t); } break;
-        case 15: if (rng()%20==0) { if (p.in.chapters.empty()) p.in.chapters = {{0, name()}, {50, name()}}; else p.in.chapters.clear(); ++p.in.chapters_revision; p.changed(t); } break;
+        case 15: if (rng()%3==0) {  // (1.5) the online page and the account: answers coming, notices, typing
+                   switch (rng() % 8) {
+                     case 0: online_inputs(); p.changed(t); break;
+                     case 1: p.online_ask(t); break;
+                     case 2: p.limit_notice(rng() % 2, t); break;
+                     case 3: p.open_account(t); break;
+                     case 4: { static const char* typed[] = {"gabrinheo", "a@b.c", "senha secreta", "\x01\x7f", "\xff\xc3", "linha\noutra", "日本", ""};
+                               p.type_text(rng() % 6 == 0 ? std::string(rng() % 2000, 'x') : std::string(typed[rng() % 8]), t); break; }
+                     case 5: { std::string n, w; p.take_login(n, w); } break;
+                     case 6: if (p.panel_is_account()) p.back_to_online(t); break;
+                     default: p.toast(name(), "globe", t); break;
+                   }
+                 } else if (rng()%20==0) { if (p.in.chapters.empty()) p.in.chapters = {{0, name()}, {50, name()}}; else p.in.chapters.clear(); ++p.in.chapters_revision; p.changed(t); } break;
         case 12: { p.in.paused = !p.in.paused; p.changed(t); } break;
         case 13: if (rng()%25==0) { p.in.mini_player = !p.in.mini_player; p.resize(z[0], z[1], sc); p.changed(t); } break;
         case 14: if (rng()%25==0) { static const int ui[] = {-1, 0, 1, 2}; p.in.ui_scale = ui[rng() % 4]; p.resize(z[0], z[1], sc); p.changed(t); } break;

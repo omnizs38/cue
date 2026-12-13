@@ -14,6 +14,9 @@ struct ReleaseInfo {
   std::string asset_url;    // browser_download_url
   std::string sha256;       // from the asset's "digest" (GitHub adds it to every upload), lowercase hex
   int64_t size = 0;
+  // (1.5, security; update_sign.h) the author's signature, a file beside the installer named as it
+  // with ".sig" (https, at most 1 KB): empty when the release has none, and then it is not offered
+  std::string sig_url;
 };
 
 constexpr int64_t kUpdateEvery = 3 * 24 * 3600;  // seconds between automatic checks

@@ -1,9 +1,10 @@
 // The subtitle tracks and a film's chapters scroll inside a bounded viewport; controls remain fixed.
 #include "play.h"
+#include "../core/i18n.h"
 #include <algorithm>
 #include <cmath>
 
-void PlayView::layout_sub_list() {
+bool PlayView::layout_sub_list() {
   cc_drag_=false;
   cc_scale_=std::min({panel_s(),w_/220.,h_/180.});
   // the menu clear of the bar and of the window's buttons with at least two tracks in view: in a
@@ -23,8 +24,12 @@ void PlayView::layout_sub_list() {
   int width=210;
   for(const auto& row:rows_)if(row.id!=list_row()) {
     int padding=row.k==RK::Stepper?85+(row.tag.empty()?0:text_w(row.tag,1)+4):row.k==RK::Toggle?48:38;
-    width=std::max(width,text_w(row.label,1)+padding);
+    width=std::max(width,text_w(row.label,1)+padding+(panel_==Panel::Online&&!row.right.empty()?text_w(row.right,1)+12:0));
+    // (1.5) the online menu's last line: "legendas do OpenSubtitles.com", the name a link
+    if(row.id==R_ONLINE_CREDIT)width=std::max(width,26+text_w(i18n::format(str::online_credit,{{"name",row.label}}),1)+10);
   }
+  // (1.5) an online version: its name, then where it came from on the right ("por IA")
+  for(const auto& row:rows_)if(row.id==R_ONLINE_PICK)width=std::max(width,text_w(row.label,1)+(row.right.empty()?0:text_w(row.right,1)+12)+38);
   // a chapter: its name, then where it starts (on the right, as the menus show a shortcut)
   for(const auto& row:rows_)if(row.id==R_CHAPTER)width=std::max(width,text_w(row.label,1)+text_w(row.right,1)+50);
   if(big_panel())width=big_width();  // (the one panel's width)
@@ -36,15 +41,34 @@ void PlayView::layout_sub_list() {
   for(int i=cc_first_+cc_count_;i<(int)rows_.size();++i)footer+=row_units(rows_[i])*s;
   // (1.4.2) at most kListRows in view, the rest scrolls: in full screen a film with 32 subtitles
   // made the menu almost as tall as the screen (Biel, 24/11)
-  double header=24*s,natural=header+std::min(cc_count_,kListRows)*cc_row_h_+footer;
+  // (1.5) rows between the title and the list (the online menu's "automático", its rule, its
+  // "procurando") stay above the list, fixed, as the title does
+  double header=24*s;
+  if(cc_count_)for(int i=1;i<cc_first_;++i)header+=row_units(rows_[i])*s;
+  double natural=header+std::min(cc_count_,list_rows_max())*cc_row_h_+footer;
   Rect dock=dock_rect();
   const int top=in.fullscreen?0:chrome_room();
   int room=std::max(dock.y-top,h_-dock.b())-12*s;
   int available=room>=std::min(150.0,natural/s)*s?room:h_-top-16*s;
+  // (1.5, QA) a long list (a Blu-ray's 14 subtitles) stays above the bar while two of its rows fit
+  // there, scrolling, as the online menu does: at "maior" in a film's window on Full HD it went
+  // over the bar, its own CC button under it
+  if(cc_count_>2&&available>room&&room>=header+footer+2*cc_row_h_)available=room;
+  // (1.5) the online menu holds more fixed rows than the others: where its list still has two rows
+  // above the bar, it stays above the bar (its list shorter), never over it; where it hasn't (a
+  // window of a few hundred pixels), it is laid out as the other menus, its rows smaller
+  if(panel_==Panel::Online) {
+    if(room<header+footer+std::min(2,std::max(1,cc_count_))*cc_row_h_) {online_list_=false;cc_scroll_.snap(0);return false;}
+    available=room;
+  }
   // (rounded up: a row still opening left a fraction of a pixel short, and a scrollbar flashed)
   ph_=std::max(1,(int)std::min(std::ceil(natural-1e-6),(double)available));
   cc_viewport_={2*s,header,pw_-4*s,std::max(0.,ph_-header-footer)};
   if(!rows_.empty()) {rows_[0].r={2*s,4*s,pw_-4*s,20*s};rows_[0].parts.clear();}
+  if(cc_count_) {
+    double py=24*s;
+    for(int i=1;i<cc_first_;++i) {auto& row=rows_[i];const double rh=row_units(row);row.r={2*s,py,pw_-4*s,rh*s};row.parts.clear();py+=rh*s;}
+  }
   for(int i=0;i<cc_count_;++i) {
     auto& row=rows_[cc_first_+i];row.r={0,i*cc_row_h_,cc_viewport_.w,cc_row_h_};row.parts.clear();
     const int right=row.right.empty()?0:text_w(row.right,s)+(int)(10*s);
@@ -72,6 +96,7 @@ void PlayView::layout_sub_list() {
   cc_scroll_.target=std::clamp(cc_scroll_.target,0.,cc_scroll_max());
   cc_scroll_.x=std::clamp(cc_scroll_.x,0.,cc_scroll_max());
   sub_scrollbar();panel_dirty_=true;
+  return true;
 }
 double PlayView::cc_scroll_max() const { return std::max(0,cc_count_*cc_row_h_-cc_viewport_.h); }
 void PlayView::sub_scrollbar() {

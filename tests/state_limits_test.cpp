@@ -5,6 +5,9 @@
 #include <climits>
 #include "../src/core/release.h"
 #include <iostream>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 int main() {
   assert(compare_versions("999999999999999999999999999999999.1", "1.1.1") > 0);
   ReleaseInfo release;
@@ -78,6 +81,20 @@ int main() {
     assert(s.save(held));
     Store again; assert(again.load(held) && again.volume==77 && again.language=="en" && again.recents.size()==3);
   }
+#ifdef _WIN32
+  // (pull request #29, omnizs38) A file held with no sharing for a moment (a scanner, the indexer,
+  // right after Cue wrote it) is called unreadable, and nothing is saved over it; once the holder
+  // lets go, the same file loads normally. (Windows only: the share modes are Windows')
+  {
+    auto held=dir/"held-share.json";
+    { Store r; r.volume=55; r.onboarded=true; r.save_blocked=false; std::string o=r.json(); std::ofstream f(held,std::ios::binary); f<<o; }
+    HANDLE h=CreateFileW(held.wstring().c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);
+    assert(h!=INVALID_HANDLE_VALUE);
+    Store locked; assert(!locked.load(held)); assert(locked.load_status=="unreadable" && locked.save_blocked);
+    CloseHandle(h);
+    Store again; assert(again.load(held)); assert(!again.save_blocked && again.volume==55);
+  }
+#endif
   std::filesystem::remove_all(dir);
   std::cout << "state bounds: extreme integers, geometry, JSON node budget, oversized-file backup recovery passed\n";
 }

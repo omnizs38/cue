@@ -23,7 +23,7 @@
 // The helper's own work: `film` heard, `sub` ("track:N" by order, "track:#N" by its number in the
 // file, or "track:auto", for one of the film's own
 // tracks) lined up, the answer written to `out` (subsync::encode, then a few measurements). 0 when
-// it did; `options`: mode=quick|whole, dur=S, tracks=auto|off, cuts=0|1, copy=PATH (the corrected
+// it did (4: another helper kept the scratch files past kHelperWait, nothing done); `options`: mode=quick|whole, dur=S, tracks=auto|off, cuts=0|1, copy=PATH (the corrected
 // copy, when there are cuts); for measuring only: shift=S, shuffle=N, ref-shift=S.
 int sub_sync_main(const std::string& out, const std::string& film, const std::string& sub,
                   const std::vector<std::string>& options);
@@ -46,6 +46,7 @@ class SubSyncer {
     std::wstring copy;           // the corrected copy (cuts), in Cue's folder; empty: none
     const char* why = "";       // not run: why (the film's place, the battery, the PC, the helper), for cue.log
     bool failed = false;         // not run because the helper broke (crashed, stalled, too long): tried again later
+    int code = 0;                // (1.5, 6/12) the helper's exit code when it broke, for cue.log (9: it crashed)
   };
   SubSyncer() = default;
   ~SubSyncer();
@@ -57,7 +58,8 @@ class SubSyncer {
   void cancel();   // Esc on the line: the helper ends now, no answer
   void stop();     // closing
   // the corrected copies' rotation (sub_sync_cache.h): those not in `keep` (or past the folder's
-  // limit) are deleted, on a thread of its own at the lowest priority, once
+  // limit) are deleted, on a thread of its own at the lowest priority, once; and what a helper
+  // ended in the middle left (its samples), only while no helper works (sub_sync_scratch.h)
   void tidy(std::vector<std::string> keep);
 
  private:

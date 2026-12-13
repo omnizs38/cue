@@ -4,6 +4,8 @@ Cue keeps playback independent from interface work. Hidden/idle UI avoids redraw
 
 Current review, measurements and native checks: [PERFORMANCE-REVIEW.md](PERFORMANCE-REVIEW.md).
 
+- Music's list open beside the cover (1.5, 12/12; `tools/benchmark_music_list.cpp`): the list drew itself again on every move of the mouse anywhere in the window, and its fades at the top and the foot rounded four channels a pixel one by one. Now a move redraws it only while a row or its scrollbar is held (a row's hover comes and goes in its own tick), and the fades round each of the 256 values once a row. The same pixels, frame by frame (a digest of every visible layer over 2,400 frames: the pointer over the list, over the bar, in and out of it, a row dragged, the mini player). At 4K and 175%, per frame of Cue's own work: the pointer over the bar 1.06 → 0.23 ms and 107 → 32 MB/s handed to the engine; over the list 0.94 → 0.64 ms. At 1600×900 and 125%: 0.38 → 0.14 ms and 0.26 → 0.23 ms.
+
 ## Current approach
 
 - Paint the window before loading the engine DLL; overlap engine startup with the home exit animation. Opened with a film, the window is made in the film's shape from its file's header (`core/media_header.h`) and paints black: no home, no reshape (1.4).

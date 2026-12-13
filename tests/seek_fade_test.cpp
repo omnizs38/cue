@@ -33,5 +33,26 @@ int main() {
   f = {}; f.out_from(30, .5);
   { const double g = f.step(30).gain; assert(g > .49 && g < .51); }
   f = {}; f.out_from(30, 1); assert(f.step(30).gain == 1);
-  std::puts("Seek audio envelope: timer-only dispatch, one seek, gain recovery, restart, timeout and idle at 8/10/16/250 ms passed");
+  // (1.5) in place (the sound's filters rebuilt, no jump): one command, a short silence of its own,
+  // then the breath in, never a wait for a restart that does not come
+  {
+    SeekFade p; p.in_place = true; p.out_from(40, 1);
+    int dispatches = 0, waits = 0;
+    double gain = 1, back = -1;
+    for (int i = 0; i <= 1000 && p.stage; ++i) {
+      const double t = 40 + i * 0.001;
+      const auto s = p.step(t);
+      dispatches += s.dispatch;
+      waits += p.stage == 2;
+      if (s.gain >= 0) gain = s.gain;
+      if (p.stage == 0 && back < 0) back = t - 40;
+    }
+    assert(dispatches == 1 && waits == 0 && gain == 1 && p.stage == 0 && !p.in_place);
+    assert(back > SeekFade::kInPlaceOut + SeekFade::kInPlaceHold + SeekFade::kInPlaceIn - 0.002 && back < 0.75);
+    // (1/12) a breath, not a cut: never more than a tenth of the level in one 8 ms step
+    SeekFade q; q.in_place = true; q.stage = 1; q.t0 = 50;
+    double last = 1;
+    for (double t = 50; q.stage; t += 0.008) { const auto s = q.step(t); if (s.gain >= 0 && !s.dispatch) { assert(std::fabs(s.gain - last) <= 0.1); last = s.gain; } else if (s.dispatch) last = 0; }
+  }
+  std::puts("Seek audio envelope: timer-only dispatch, one seek, gain recovery, restart, timeout, idle at 8/10/16/250 ms and in place passed");
 }

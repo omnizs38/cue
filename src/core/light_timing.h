@@ -7,14 +7,14 @@
 // asks the helper for one sample more than before:
 //  - the frame is asked for a moment ahead (what the helper takes to decode it), and its colours
 //    wait for the film to get there: the light changes with the picture, not after it;
-//  - every change is a breath (17/11, LightBreath: four stages in OKLab, it starts without a jolt,
-//    gathers and lands softly); a cut (colours far from the ones shown) breathes a little faster
-//    (90% in ~1.3 s, as the S of 16r), gradual changes at the pace they always had (~0.9 s on
-//    average). The breath begins a moment before the cut's frame (its first 3% are not seen), so
-//    what is seen starts with the cut.
+//  - every change glides (core/light_flow.h, in OKLab: it starts without a jolt and lands softly); a
+//    cut (colours far from the ones shown) goes a little faster (90% in ~1.3 s, as the S of 16r),
+//    gradual changes at the pace they always had (~0.9 s on average). The glide begins a moment
+//    before the cut's frame (its first 3% are not seen), so what is seen starts with the cut.
+//    (17/11's LightBreath, four stages in a row, was this before light_flow.h; gone in 1.5)
 struct LightTiming {
-  static constexpr double kTauGradual = 0.225;  // each of the breath's four stages: ~0.9 s on average, as before
-  static constexpr double kTauCut = 0.2;        // a new scene: 90% in ~1.3 s (see LightBreath)
+  static constexpr double kTauGradual = 0.225;  // gradual changes: ~0.9 s on average, as before
+  static constexpr double kTauCut = 0.2;        // a new scene: 90% in ~1.3 s
   static constexpr double kPreroll = 0.2;       // the breath starts this long before its frame (film seconds)
   static constexpr double kCutDistance = 48;  // mean of the zones' largest channel difference (0..255)
   static constexpr double kLeadMax = 0.8;     // never asks further ahead than this (film seconds)

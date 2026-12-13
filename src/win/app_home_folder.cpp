@@ -13,6 +13,7 @@
 #include "app.h"
 
 #include "../core/i18n.h"
+#include "../core/util.h"
 #include "home_folder_win.h"
 #include "platform.h"
 
@@ -103,7 +104,8 @@ void App::on_home_folder_timer() {
 // "mostrar uma pasta…" (the ···) or "escolher pasta…" (Settings): Windows' folder picker (it does
 // not add the folder to Windows' own recent places while "mostrar na tela inicial" is off)
 void App::choose_home_folder() {
-  const std::string p = pick_folder_dialog(hwnd_);
+  // (1.5, 12/12) the window says what the line said: "escolher pasta" (it said "adicionar pasta")
+  const std::string p = pick_folder_dialog(hwnd_, window_title_of(tr(str::home_pick_folder)));
   if (p.empty()) return;
   if (mode_ == Mode::Home) home_.swap_animated(now(), &home_back_);
   const bool same = normalize_path(p) == normalize_path(store_.home_folder);

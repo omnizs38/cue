@@ -11,10 +11,16 @@ for src in src/core/*.cpp src/ui/*.cpp installer/setup_ui.cpp; do
   g++ $F -c "$src" -o "$o" || echo "FAILED compile $src"
   objs+=("$o")
 done
+# the subtitle sync's speech detector (libfvad, C), as tools/test.sh links it
+for c in third_party/libfvad/src/*.c third_party/libfvad/src/*/*.c; do
+  o=$out/obj/fvad_$(basename "${c%.c}").o
+  gcc -O1 -g -fsanitize=address,undefined -Ithird_party/libfvad/include -c "$c" -o "$o" || echo "FAILED compile $c"
+  objs+=("$o")
+done
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1} UBSAN_OPTIONS=${UBSAN_OPTIONS:-print_stacktrace=1}
 bad=0
 for t in tests/*_test.cpp; do
-  [[ $t == tests/*_engine_test.cpp || $t == tests/ui_language_win_test.cpp || $t == tests/recent_thumbs_win_test.cpp ]] && continue  # (Windows only)
+  [[ $t == tests/*_engine_test.cpp || $t == tests/*_win_test.cpp ]] && continue  # (Windows only, as tools/test.sh skips them)
   n=$(basename "${t%.cpp}")
   g++ $F "$t" "${objs[@]}" -o "$out/bin/$n" || { echo "FAILED compile $n"; bad=1; continue; }
   if ! timeout 1800 "$out/bin/$n" > "$out/$n.log" 2>&1 || grep -q "Sanitizer\|runtime error" "$out/$n.log"; then

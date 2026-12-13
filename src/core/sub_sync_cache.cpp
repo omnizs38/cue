@@ -1,3 +1,4 @@
+#include <cctype>
 #include "sub_sync_cache.h"
 
 #include <algorithm>
@@ -64,6 +65,35 @@ std::vector<std::string> keep_copies(SettingsStore& store, int64_t now) {
     if (e.how != SyncHow::Manual) e.algo = -1;
   }
   return keep;
+}
+
+std::string copy_stem(uint64_t moment, uint64_t process, uint64_t job) {
+  // (splitmix64 over the three: any change in one changes all 16 digits; the moment alone already
+  // never repeats on one PC)
+  uint64_t x = moment ^ (process * 0x9E3779B97F4A7C15ull) ^ (job * 0xBF58476D1CE4E5B9ull);
+  x += 0x9E3779B97F4A7C15ull;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+  x ^= x >> 31;
+  static const char hex[] = "0123456789abcdef";
+  std::string out = "sub-sync-copy-";
+  for (int i = 15; i >= 0; --i) out += hex[(x >> (i * 4)) & 15];
+  return out;
+}
+
+bool copy_trusted(const std::string& path) {
+  const size_t slash = path.find_last_of("\\/");
+  const std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+  const std::string pre = "sub-sync-copy-";
+  if (name.rfind(pre, 0) != 0 || name.size() < pre.size() + 16) return false;
+  for (size_t i = pre.size(); i < pre.size() + 16; ++i)
+    if (!std::isxdigit((unsigned char)name[i]) || std::isupper((unsigned char)name[i])) return false;
+  return name.size() == pre.size() + 16 || name[pre.size() + 16] == '.';
+}
+
+std::vector<std::string> scratch_leftovers() {
+  const std::string base = kScratch;
+  return {base + kScratchSamples[0], base + kScratchSamples[1], base + ".part"};
 }
 
 std::vector<std::string> copies_to_delete(const std::vector<FoundCopy>& found, const std::vector<std::string>& keep) {

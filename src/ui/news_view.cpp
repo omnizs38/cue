@@ -1,4 +1,5 @@
 #include "news_view.h"
+#include "../core/ui_scale.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,11 +13,11 @@ namespace {
 // colour on top. The cards are equal: the same width, the same height, the same anatomy.
 struct Item { str::Id title, line; Rgb edge; };
 constexpr int kItemCount = 3;
-// (1.4.2: the subtitles on time, a folder on the home, the history in the person's hands)
+// (1.5: subtitles found online, the balanced volume, the next episode by itself)
 const Item kItems[kItemCount] = {
-    {str::news_sync_title, str::news_sync_line, {64, 112, 226}},
-    {str::news_folder_title, str::news_folder_line, {155, 92, 214}},
-    {str::news_history_title, str::news_history_line, {232, 138, 60}},
+    {str::news_online_title, str::news_online_line, {64, 112, 226}},
+    {str::news_even_title, str::news_even_line, {232, 138, 60}},
+    {str::news_next_title, str::news_next_line, {155, 92, 214}},
 };
 constexpr int kCapTop = 2;      // art px: where the capitals start in a line of text
 constexpr int kPad = 10;        // inside a card
@@ -52,10 +53,11 @@ void NewsView::set_size(int w_, int h_, double s_) {
   h = h_;
   ui_s = std::max(1.0, s_);
   // a comfortable read, like the welcome: about 720 x 405 art px fill the window
-  double fit = std::floor(std::min(w / 720.0, h / 405.0) * 2) / 2;
-  s = std::max(ui_s, std::min(std::max(1.0, fit), ui_s * 1.5));
+  // (1.5, 8/12: whole art px from 2 up; on the author's 4K at 175% the news were at 3.5)
+  double fit = art_floor(std::min(w / 720.0, h / 405.0));
+  s = std::max(ui_s, std::min(std::max(1.0, fit), art_floor(ui_s * 1.5)));
   layout();
-  while (overflow_ && s > 1) { s = std::max(1.0, s - 0.5); layout(); }
+  while (overflow_ && s > 1) { s = art_down(s); layout(); }
   changed_ = true;
 }
 
@@ -355,57 +357,68 @@ void NewsView::draw_card(Canvas& c, int i, const Rect& r, double a, double now) 
                 (int)std::lround(kIllus * s)};
   // its miniature plays once the card is in, and again each time the pointer comes to it
   const double lt = reduce_motion() ? 10.0 : std::min(t - kMiniIn, now - card_t0_[i]);
-  // a row of a list, small: a picture, its name and a grey line
-  auto row = [&](int x, int y, int k, int name_w, double ra) {
-    const Canvas& t = thumbs_[k % 3];
-    const int tw = 16 * u, th = 9 * u;
-    for (int yy = 0; yy < th; yy += u)  // (the stand-in's own colours, a few of them)
-      for (int xx = 0; xx < tw; xx += u) {
-        const uint32_t v = t.px[(size_t)std::min(t.h - 1, yy * t.h / th) * t.w + std::min(t.w - 1, xx * t.w / tw)];
-        c.fill(x + xx, y + yy, u, u, Rgb{(uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v}, a * ra);
-      }
-    c.fill(x + tw + 4 * u, y + u, name_w * u, 2 * u, p.fg, a * ra * 0.9);
-    c.fill(x + tw + 4 * u, y + 5 * u, (name_w * 3 / 5) * u, u, p.dim, a * ra);
-  };
+
   if (i == 0) {
-    // the subtitles on time: a film's voice, and its line arriving late; the line slides back
-    // under the voice and lights up in the card's colour
-    const int nb = 26, bw = 2 * u, gap = 2 * u, gw = nb * bw + (nb - 1) * gap;
-    const int x0 = il.x + (il.w - gw) / 2, mid = il.y + 19 * u;
-    const int speak0 = 9, speak1 = 17;  // the bars where someone speaks
-    const int hs[nb] = {1, 2, 1, 1, 2, 1, 1, 2, 1, 6, 10, 7, 12, 9, 11, 6, 8, 1, 2, 1, 1, 2, 1, 1, 2, 1};
-    const double e = ease_out(clamp01d((lt - 0.25) / 0.8));
-    for (int k = 0; k < nb; ++k) {
-      const bool voice = k >= speak0 && k < speak1;
-      const int bh = hs[k] * u;
-      c.fill(x0 + k * (bw + gap), mid - bh, bw, 2 * bh, voice ? mix(p.faint, col, 0.35 + 0.5 * e) : p.faint, a);
-    }
-    const int lx = x0 + speak0 * (bw + gap) - u, lw = (speak1 - speak0) * (bw + gap) + u;
-    const int late = (int)std::lround((1 - e) * 22) * u;
-    const int py = mid + 14 * u;
-    const Rgb lc = mix(p.dim, col, e);
-    c.fill(lx + late, py, lw, u, lc, a);  // the line's span, under the voice when on time
-    c.fill(lx + late + (lw - 26 * u) / 2, py + 4 * u, 26 * u, 2 * u, mix(p.dim, p.fg, e), a);
-    c.fill(lx + late + (lw - 16 * u) / 2, py + 8 * u, 16 * u, 2 * u, mix(p.dim, p.fg, e), a);
-  } else if (i == 1) {
-    // a folder on the home: the folder, and its files coming in under it, the newest first
-    const BitmapDef* fb = bmp("folder");
-    const int gw = 76 * u, x0 = il.x + (il.w - gw) / 2;
-    if (fb) c.bitmap(fb, x0, il.y + 10 * u, 2 * u, col, a);
-    const int rx = x0 + 28 * u;
+    // subtitles found online: the globe, and a film's frame; its lines come down into it, one after
+    // the other, and light up in the card's colour
+    const int fw = 56 * u, fh = 32 * u, gw = 14 * u + 10 * u + fw, x0 = il.x + (il.w - gw) / 2, fy = il.y + 9 * u;
+    const BitmapDef* gb = bmp("globe");
+    const double gl = ease_out(clamp01d((lt - 0.05) / 0.3));
+    if (gb) c.bitmap(gb, x0, fy + 9 * u, 2 * u, mix(p.dim, col, gl), a);
+    const int fx = x0 + 24 * u;
+    const Canvas& t = thumbs_[2];  // (a film: Cue's own stand-in, a few of its colours)
+    for (int yy = 0; yy < fh; yy += u)
+      for (int xx = 0; xx < fw; xx += u) {
+        const uint32_t v = t.px[(size_t)std::min(t.h - 1, yy * t.h / fh) * t.w + std::min(t.w - 1, xx * t.w / fw)];
+        c.fill(fx + xx, fy + yy, u, u, mix(Rgb{(uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v}, p.screen, 0.35), a);
+      }
+    // the dots between them: the subtitle on its way
     for (int k = 0; k < 3; ++k) {
-      const double e = ease_out(clamp01d((lt - 0.15 - 0.14 * k) / 0.45));
-      const int y = il.y + 7 * u + k * 13 * u + (int)std::lround((1 - e) * 4) * u;
-      row(rx, y, k, k == 0 ? 26 : k == 1 ? 20 : 23, e);
+      const double on = clamp01d((lt - 0.25 - 0.12 * k) / 0.15);
+      c.fill(x0 + 16 * u + k * 3 * u, fy + 15 * u, u, u, mix(p.faint, col, on), a);
+    }
+    for (int k = 0; k < 2; ++k) {
+      const double e = ease_out(clamp01d((lt - 0.6 - 0.22 * k) / 0.4));
+      if (e <= 0) continue;
+      const int lw = (k == 0 ? 38 : 26) * u, ly = fy + fh - (k == 0 ? 11 : 6) * u - (int)std::lround((1 - e) * 4) * u;
+      c.fill(fx + (fw - lw) / 2, ly, lw, 2 * u, mix(p.fg, col, 0.25 * (1 - e)), a * e);
+    }
+  } else if (i == 1) {
+    // the balanced volume: a film's sound, its loud bars pressed down between a ceiling and a
+    // floor in the card's colour, the quiet ones (the voices) lifted a little
+    const int nb = 26, bw = 2 * u, gap = 2 * u, gw = nb * bw + (nb - 1) * gap;
+    const int x0 = il.x + (il.w - gw) / 2, mid = il.y + 25 * u;
+    const int hs[nb] = {2, 3, 2, 4, 3, 2, 14, 18, 16, 12, 3, 4, 3, 2, 4, 3, 2, 15, 19, 13, 4, 3, 2, 3, 4, 2};
+    const double e = ease_out(clamp01d((lt - 0.3) / 0.7));
+    const int cap = 9;
+    const int ch = (int)std::lround(19 - (19 - cap) * e);  // the ceiling comes down
+    c.fill(x0 - 2 * u, mid - (ch + 1) * u, gw + 4 * u, u, mix(p.faint, col, e), a);
+    c.fill(x0 - 2 * u, mid + ch * u, gw + 4 * u, u, mix(p.faint, col, e), a);
+    for (int k = 0; k < nb; ++k) {
+      const int loud = hs[k];
+      const int h = loud > cap ? (int)std::lround(loud - (loud - cap) * e) : (int)std::lround(loud + std::min(2, cap - loud) * e);
+      c.fill(x0 + k * (bw + gap), mid - h * u, bw, 2 * h * u, loud > cap ? mix(p.dim, col, e) : p.dim, a);
     }
   } else {
-    // the history: "show on home" turned off, and the list going quietly under it
-    const int gw = 80 * u, x0 = il.x + (il.w - gw) / 2;
-    const double off = ease_out(clamp01d((lt - 0.55) / 0.35));
-    c.fill(x0, il.y + 7 * u, 40 * u, 2 * u, p.dim, a);
-    draw_switch(c, x0 + gw - kSwitchW * u, il.y + 5 * u, u, 1 - off, col, 0, true, a);
-    c.fill(x0, il.y + 17 * u, gw, u, p.faint, a);
-    for (int k = 0; k < 2; ++k) row(x0, il.y + 23 * u + k * 13 * u, k + 1, k == 0 ? 30 : 22, 1 - 0.85 * off);
+    // the next episode by itself: one ends (its bar fills), and the next comes in beside it
+    const int tw = 40 * u, th = 23 * u, gw = 2 * tw + 10 * u, x0 = il.x + (il.w - gw) / 2, y0 = il.y + 8 * u;
+    auto pic = [&](int x, int y, double ra) {
+      const Canvas& t = thumbs_[1];
+      for (int yy = 0; yy < th; yy += u)
+        for (int xx = 0; xx < tw; xx += u) {
+          const uint32_t v = t.px[(size_t)std::min(t.h - 1, yy * t.h / th) * t.w + std::min(t.w - 1, xx * t.w / tw)];
+          c.fill(x + xx, y + yy, u, u, Rgb{(uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v}, a * ra);
+        }
+    };
+    const double fill = ease_out(clamp01d((lt - 0.1) / 0.6));
+    const double next = ease_out(clamp01d((lt - 0.75) / 0.45));
+    pic(x0, y0, 1.0 - 0.5 * next);
+    c.fill(x0, y0 + th + 3 * u, tw, u, p.faint, a);
+    c.fill(x0, y0 + th + 3 * u, (int)std::lround(tw / u * fill) * u, u, mix(p.fg, col, 0.5), a);
+    const BitmapDef* cb = bmp("chev-right5");
+    if (cb) c.bitmap(cb, x0 + tw + 4 * u, y0 + (th - 5 * u) / 2, u, mix(p.faint, col, next), a);
+    if (next > 0) pic(x0 + tw + 10 * u + (int)std::lround((1 - next) * 6) * u, y0, next);
+    c.fill(x0 + tw + 10 * u, y0 + th + 3 * u, tw, u, mix(p.screen, p.faint, next), a);
   }
   const int tx = r.x + (int)std::lround(kPad * s);
   const int ty = r.y + (int)std::lround((2 + kPad + kIllus + kPad) * s);

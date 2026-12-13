@@ -52,6 +52,10 @@ const BitmapDef* bmp(std::string_view name) {
         // in colour (a rainbow's arcs) or black and white (a disc half dark, half light)
         {"look-color",9,6,"..#####.." ".#.....#." "#..###..#" "#.#...#.#" "#.#...#.#" "#.#...#.#"},
         {"look-mono",7,7,"..###.." ".#..##." "#...###" "#...###" "#...###" ".#..##." "..###.."},
+        // (1.5) the film's picture: a sun, its disc half lit (the light and the contrast together)
+        {"picture",9,9,"....#...." ".#.....#." "...###..." "..#.###.." "#.#.###.#" "..#.###.." "...###..." ".#.....#." "....#...."},
+        // (1.5) before and after: a frame half as the file is, half adjusted (held: the original)
+        {"compare",9,7,"#########" "#...#####" "#...#####" "#...#####" "#...#####" "#...#####" "#########"},
         // a film's chapters: its table of contents, a point and a line for each part
         {"chapters",9,5,"#.######." "........." "#.#######" "........." "#.#####.."},
         {"queue",9,7,"#........" "##.######" "#........" "........." "...######" "........." "...######"},  // now playing, then what follows
@@ -65,7 +69,17 @@ const BitmapDef* bmp(std::string_view name) {
         {"box-off", 7, 7, "#######" "#.....#" "#.....#" "#.....#" "#.....#" "#.....#" "#######"},
         {"box-on", 7, 7, "#######" "#.....#" "#....##" "##..#.#" "#.##..#" "#.....#" "#######"},
         // back to how it was: an arrow going round, anticlockwise (drawn mirrored, it is "undo")
-        {"reset", 7, 7, "###.##." "##....#" "#.#...#" "......#" "#.....#" ".#...#." "..###.."},
+        // (1.5, Biel 13/12: "achei feio") redrawn in the clean round arrow of "search-again", its
+        // mirror: going anticlockwise, the head at the top left, as before
+        {"reset", 7, 7, "#.###.." "##...#." "###...#" "......#" "#.....#" ".#...#." "..###.."},
+        // (1.5, Biel 13/12: the old arrow for "buscar de novo" looked broken) look again: a round
+        // arrow going clockwise, its head at the top right, as the usual "refresh"
+        // (1.5, Biel 13/12) back: a thin arrow, its slants softened (the "<" of every menu's header
+        // and of the player's corner; it was a heavy half-pixel arrow drawn from an SVG)
+        {"back", 4, 7, "...#" "..#:" ".#:." "#:.." ".#:." "..#:" "...#"},
+        // (1.5, Biel 13/12) "doar um café": a cup, its handle and two wisps of steam
+        {"coffee", 9, 9, ".:#.:#..." ".#:.#:..." "........." "#######.." "#.....##:" "#.....#.#" "#.....##:" ":#...#:.." ".:###:..."},
+        {"search-again", 7, 7, "..###.#" ".#...##" "#...###" "#......" "#.....#" ".#...#." "..###.."},
         // the delay back to zero (24/11): a thin arrow turning back, as light as the minus and plus beside it
         {"back-zero", 7, 6, ".#....." "#####.." ".#...#." "......#" ".....#." "#####.."},
         // the mini player: a small picture in the corner of a big one
@@ -77,6 +91,18 @@ const BitmapDef* bmp(std::string_view name) {
         // Settings' two pages: a film (a screen with its play mark) and music (two notes on one beam)
         {"set-video", 9, 7, "#########" "#.......#" "#..#....#" "#..##...#" "#..#....#" "#.......#" "#########"},
         {"set-music", 7, 7, "..#####" "..#...#" "..#...#" "..#...#" ".##..##" "###.###" "##..##."},
+        // (1.5) "volume equilibrado": a wave held between a ceiling and a floor
+        {"level", 9, 7, "#########" "........." ".#...#..." "#.#.#.#.#" "...#...#." "........." "#########"},
+        // (1.5) the OpenSubtitles account's fields: a person (head and shoulders), a padlock with its keyhole
+        {"user", 7, 7, "..###.." ".#...#." ".#...#." "..###.." "......." ".#####." "#.....#"},
+        {"lock", 7, 7, "..###.." ".#...#." ".#...#." "#######" "#..#..#" "#..#..#" "#######"},
+        // (1.5, 5/12) Caps Lock on: the key's own mark, an open arrow up over a bar
+        {"caps", 7, 7, "...#..." "..#.#.." ".#...#." "###.###" "..###.." "......." "..###.."},
+        // (1.5, Biel 6/12) the password shown or not: an eye open, an eye shut (its lashes down); and
+        // "sair" as a door: a frame open on the right, an arrow going out of it
+        {"eye", 9, 7, "........." "...###..." ".##...##." "#...#...#" ".##...##." "...###..." "........."},
+        {"eye-shut", 9, 7, "........." "........." "#.......#" ".##...##." "...###..." ".#..#..#." "........."},
+        {"exit", 7, 7, "####..." "#......" "#....#." "#.#####" "#....#." "#......" "####..."},
         {"mixer", 9, 7, ".#..#..#." ".#.###.#." ".#..#..#." ".#..#.###" "###.#..#." ".#..#..#." ".#..#..#."},
     };
     for (auto& b : extra) m[b.name] = &b;
@@ -125,6 +151,9 @@ static const GlyphDef kExtraGlyphs[] = {
     {"\xc2\xa1", 2, "........#...#.#.#.#.#..."},  // inverted exclamation mark
     {"\xc2\xa0", 3, "...................................."},  // no-break space
     {"\xe2\x80\xaf", 2, "........................"},  // narrow no-break space
+// (1.5, the QA's item 11) the Latin Extended-A letters no font of Cue had ("Lietuvi\xc5\xb3", "Latvie\xc5\xa1u",
+// "Dvo\xc5\x99\xc3\xa1k"): tools/gen_latin_glyphs.py
+#include "latin_glyphs.inc"
 };
 
 // Glyphs missing from the Omni (CJK, kana, Greek, Cyrillic, extra Latin) come from
@@ -309,6 +338,7 @@ void Canvas::cells(const char* grid, int gw, int gh, int x, int y, double cell, 
         fill_pixels(x + first * whole, y + j * whole, (i - first) * whole, whole, c, a);
       }
     }
+    soft_cells(grid, gw, gh, x, y, cell, c, a);
     return;
   }
   for (int j = 0; j < gh; ++j) {
@@ -322,6 +352,20 @@ void Canvas::cells(const char* grid, int gw, int gh, int x, int y, double cell, 
       fill_pixels(left, top, (int)std::lround(x + i * cell) - left, height, c, a);
     }
   }
+  soft_cells(grid, gw, gh, x, y, cell, c, a);
+}
+
+// (1.5, 13/12) an icon's soft pixels: '+' at 60% and ':' at 30% of its ink, for the round of a
+// curve or the end of a slant (the back arrow, the coffee's steam). Whole art px like the rest.
+void Canvas::soft_cells(const char* grid, int gw, int gh, int x, int y, double cell, Rgb c, double a) {
+  for (int j = 0; j < gh; ++j)
+    for (int i = 0; i < gw; ++i) {
+      const char ch = grid[j * gw + i];
+      if (ch != '+' && ch != ':') continue;
+      const int left = (int)std::lround(x + i * cell), top = (int)std::lround(y + j * cell);
+      fill_pixels(left, top, (int)std::lround(x + (i + 1) * cell) - left, (int)std::lround(y + (j + 1) * cell) - top, c,
+                  a * (ch == '+' ? 0.6 : 0.3));
+    }
 }
 
 void Canvas::bitmap(const BitmapDef* b, int x, int y, double cell, Rgb c, double a, bool flip_x) {
@@ -329,9 +373,9 @@ void Canvas::bitmap(const BitmapDef* b, int x, int y, double cell, Rgb c, double
   if (!flip_x) { cells(b->cells, b->w, b->h, x, y, cell, c, a); return; }
   for (int j = 0; j < b->h; ++j)
     for (int i = 0; i < b->w; ++i)
-      if (b->cells[j * b->w + i] == '#') {
+      if (const char ch = b->cells[j * b->w + i]; ch == '#' || ch == '+' || ch == ':') {
         int xi = flip_x ? (b->w - 1 - i) : i;
-        fill(x + xi * cell, y + j * cell, cell, cell, c, a);
+        fill(x + xi * cell, y + j * cell, cell, cell, c, a * (ch == '#' ? 1.0 : ch == '+' ? 0.6 : 0.3));
       }
 }
 
@@ -453,6 +497,21 @@ void Canvas::blit(const Canvas& src, int x, int y, double a) {
         if (sa) d[i] = premultiplied(sv) ? over_premul(sv, d[i], 255 - sa) : over(sv, d[i]);
       }
     }
+  }
+}
+
+void Canvas::mix_with(const Canvas& o, double k) {
+  if (o.w != w || o.h != h || o.px.size() != px.size()) return;
+  if (k <= 0) return;
+  if (k >= 1) { px = o.px; return; }
+  const uint32_t K = (uint32_t)(std::clamp(k, 0.0, 1.0) * 255 + 0.5), J = 255 - K;
+  const uint32_t* b = o.px.data();
+  uint32_t* d = px.data();
+  for (size_t i = 0, n = px.size(); i < n; ++i) {
+    const uint32_t a = d[i], c = b[i];
+    if (a == c) continue;
+    auto ch = [&](int sh) { return ((((a >> sh) & 255) * J + ((c >> sh) & 255) * K + 127) / 255) << sh; };
+    d[i] = ch(24) | ch(16) | ch(8) | ch(0);
   }
 }
 

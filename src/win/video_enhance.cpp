@@ -16,7 +16,7 @@ bool primary_gpu_nvidia() {
   static int known = -1;  // the adapter does not change while Cue runs
   if (known >= 0) return known == 1;
   known = 0;
-  HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+  HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!dxgi) return false;
   using Create = HRESULT(WINAPI*)(REFIID, void**);
   auto create = reinterpret_cast<Create>(reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1")));
@@ -38,7 +38,7 @@ DeviceTier read_device_tier() {
   DeviceTier d;
   d.threads = std::max(1, (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
   d.gpu = GpuTier::Software;  // no adapter at all: everything is drawn by the processor
-  HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+  HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!dxgi) return d;
   using Create = HRESULT(WINAPI*)(REFIID, void**);
   auto create = reinterpret_cast<Create>(reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory1")));

@@ -55,5 +55,19 @@ int main() {
     // Releasing a button twice never creates another click.
     v.mouse_up(400, 20, 13.25); v.tick(14, 0.05); expect(v, 0, 0);
   }
-  std::puts("double-click checks passed: playing/paused audio/video, enter/exit fullscreen, explicit state restoration, immediate single click exactly once, reset and keyboard cancellation, maximize, duplicate release");
+  // (1.5, 11/12) paused, a double click for full screen ends on the frame it started on: the
+  // first click played it a moment (one frame or two); playing, nothing to take back
+  for (bool paused : {true, false}) {
+    PlayView v;
+    v.in.paused = paused; v.in.dur = 600; v.in.time = 123.456;
+    v.resize(1280, 720, 2); v.reset(1); v.set_double_click_time(0.5);
+    v.tick(2, 0.05); v.take_actions();
+    v.mouse_down(640, 360, 3); v.mouse_up(640, 360, 3.02);
+    v.in.time = 123.52; v.changed(3.1);
+    v.mouse_down(640, 360, 3.2); v.mouse_up(640, 360, 3.22);
+    int seeks = 0; double to = -1;
+    for (auto a : v.take_actions()) if (a.a == PA::SeekAbsExact) { ++seeks; to = a.v; }
+    assert(paused ? seeks == 1 && to == 123.456 : seeks == 0);
+  }
+  std::puts("double-click checks passed: playing/paused audio/video, enter/exit fullscreen, explicit state restoration, immediate single click exactly once, reset and keyboard cancellation, a paused film back on its frame, maximize, duplicate release");
 }

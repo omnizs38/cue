@@ -14,10 +14,10 @@ static bool ov(const Rect& a, const Rect& b){return a.w>0&&b.w>0&&a.x<b.r()&&b.x
 int main(){
   struct Win{int w,h; unsigned dpi;};
   Win wins[]={{1280,720,96},{1366,768,96},{1920,1080,144},{2560,1440,144},{3840,2160,192},{1600,900,120},{800,450,144},{1200,675,144},{480*3/2*2,270*3/2*2,144},{2000,1100,144},{1280,720,144},{960,540,96}};
-  const char* names[]={"CC","Style","Audio","?","Speed","About","FileInfo","Language","Context","AudioMix","Queue","Settings","More"};
+  const char* names[]={"CC","Style","Audio","?","Speed","About","FileInfo","Language","Context","AudioMix","Queue","Settings","More","Online","Account"};
   int bad=0,total=0; std::map<std::string,int> by;
-  for(bool music:{false,true}) for(auto W:wins) for(int choice:{-1,2,0,3}) for(int which:{0,1,2,4,5,6,7,8,10,11,3}) {
-    if(music&&(which==0||which==1)) continue;
+  for(bool music:{false,true}) for(auto W:wins) for(int choice:{-1,2,0,3}) for(int which:{0,1,2,4,5,6,7,8,10,11,3,13,14}) {
+    if(music&&(which==0||which==1||which==13||which==14)) continue;  // (13: the subtitles' online page; 14: the account's, 1.5)
     double s=ui_scale(W.dpi,W.w,W.h,choice);
     PlayView p; p.in.dur=3000; p.in.time=100; p.in.audio_only=music; p.in.cover_scene=music; p.in.has_cover=music; p.in.cover_art=music;
     if(music){p.in.music_title="Dream Sequence";p.in.music_artist="Jane Remover";p.in.music_scene=MusicScene::wide();}
@@ -51,8 +51,10 @@ int main(){
     if(music&&lng>640) continue;
     const double k=dpi/96.0; const int W=(int)(lng*k), H=(int)(lng*k/(music?1.9:16/9.0));
     const double s=mini_scale(dpi,W,H,choice,music);  // (as the app: one scale for the mini player)
-    if(choice==kDefaultUiSize&&lng==(music?440:480)) assert(s==ui_base_scale(dpi,choice));
-    assert(s<=ui_base_scale(dpi,choice));
+    // (1.5, 10/12: 1.4.2's pixel for the mini players: mini_scale's own, at its largest)
+    const double top=mini_scale(dpi,1<<15,1<<15,choice,music);
+    if(choice==kDefaultUiSize&&lng==(music?440:480)) assert(s==top);
+    assert(s<=top);
     for(int which:{0,12}) {
       PlayView p; p.in.mini_player=true; p.in.dur=3000; p.in.audio_only=music; p.in.cover_scene=music; p.in.cover_art=music;
       if(music){p.in.music_title="Dream Sequence";p.in.music_artist="Jane Remover";p.in.music_scene=MusicScene::wide();}

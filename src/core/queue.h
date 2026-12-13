@@ -28,6 +28,14 @@ class MediaQueue {
     if(it!=paths.end())paths.erase(it);
     return paths;
   }
+  // (1.5, 11/12) a folder added to the list brings only what the list does not hold yet: "+ pasta"
+  // on the folder of songs already listed listed them twice (Biel's PC)
+  std::vector<std::string> without_listed(std::vector<std::string> paths) const {
+    paths.erase(std::remove_if(paths.begin(),paths.end(),[&](const std::string& p){
+      return std::any_of(items_.begin(),items_.end(),[&](const Item& it){return same_path(it.path,p);});
+    }),paths.end());
+    return paths;
+  }
   const std::vector<Item>& items() const { return items_; }
   uint32_t current() const { return current_; }
   uint64_t revision() const { return revision_; }

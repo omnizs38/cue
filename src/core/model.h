@@ -63,7 +63,16 @@ struct Track {
   double demux_par = 0;          // its pixels' shape (anamorphic films), when the file says (0: square)
   int demux_rotation = -1;       // how it is turned (phone videos), -1: the engine does not say
   bool hearing_impaired = false;
+  int channels = 0;     // (1.5) a sound's channels, when the file says (2 stereo, 6 a 5.1 mix)
   int64_t src_id = -1;  // (1.4.2) the track's own number in the file (Matroska TrackNumber, MP4 track_ID)
+  // (1.5, 9/12) the language Cue reads in the track (track_lang::read): its tag, its title ("Português
+  // (Brasil)", "Brazilian"), a file's name beside the film ("filme.pt-BR.srt"), or its words when the
+  // others are missing or disagree ("spa" on Portuguese lines). "" unknown. `lang` stays as the file
+  // says it (a sync's timing and a remembered track are kept by it)
+  std::string lang_seen;
+  bool lang_doubt = false;  // the tag and the title disagree, or nothing says it: its words are read (text_lang.h)
+  bool commentary = false;  // a commentary or an audio description: never chosen on its own
+  std::string stands_for;   // a sync's corrected copy: the track it stands for ("id:8:pt-BR", "file:<path>")
 };
 
 enum class SubKind { None, Text, Ass, Bitmap };
@@ -98,6 +107,11 @@ struct RecentItem {
   // changed file never gets the wrong track
   int64_t sid = -1, aid = -1;
   std::string sid_lang, aid_lang;
+  // (1.5, 9/12) a subtitle file chosen by hand (beside the film, found online, dragged in): its
+  // normalized path, since its number changes from one opening to the next. And the languages read
+  // in its tracks' words (text_lang.h): "id:3:spa" or "file:<normalized path>" -> "pt-BR"
+  std::string sid_file;
+  std::vector<std::pair<std::string, std::string>> heard;
   bool sub_visible = true;
   // (until 1.4.1 one delay for the whole file; kept for the tracks that have no timing of their
   // own, so a film timed by hand before 1.4.2 opens as it was)

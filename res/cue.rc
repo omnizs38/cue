@@ -1,3 +1,4 @@
+#pragma code_page(65001)
 #include <windows.h>
 #include "../src/core/version.h"
 1 ICON "cue.ico"
@@ -25,6 +26,24 @@ BEGIN
       VALUE "OriginalFilename", "Cue.exe"
       VALUE "FileVersion", CUE_VERSION
       VALUE "ProductVersion", CUE_VERSION
+      VALUE "LegalCopyright", CUE_LEGAL_COPYRIGHT
+      VALUE "Comments", "Player de vídeo e música. Código aberto (GPL-3.0-or-later): " CUE_SOURCE_URL
+#if CUE_STORE_BUILD
+      VALUE "SpecialBuild", "Microsoft Store"
+#endif
+    END
+    // (1.5, 12/12) the same in English, which most tools read first (an antivirus' report included)
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", CUE_DISTRIBUTOR
+      VALUE "FileDescription", "Cue"
+      VALUE "ProductName", CUE_PRODUCT_NAME
+      VALUE "InternalName", "Cue"
+      VALUE "OriginalFilename", "Cue.exe"
+      VALUE "FileVersion", CUE_VERSION
+      VALUE "ProductVersion", CUE_VERSION
+      VALUE "LegalCopyright", CUE_LEGAL_COPYRIGHT
+      VALUE "Comments", "Video and music player. Open source (GPL-3.0-or-later): " CUE_SOURCE_URL
 #if CUE_STORE_BUILD
       VALUE "SpecialBuild", "Microsoft Store"
 #endif
@@ -32,6 +51,6 @@ BEGIN
   END
   BLOCK "VarFileInfo"
   BEGIN
-    VALUE "Translation", 0x416, 1200
+    VALUE "Translation", 0x416, 1200, 0x409, 1200
   END
 END

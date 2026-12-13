@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "model.h"
+#include "picture_adjust.h"
 
 struct SettingsStore {
   static constexpr int kSchema = 7;  // 7: 1.4.1 (the default subtitle style 44 / letter spacing 0 became 36 / +1; 6 was a test build's 52)
@@ -20,7 +21,7 @@ struct SettingsStore {
   SubStyle default_style;
   double volume = 100;
   bool muted = false;
-  int ui_scale = 2;           // -1 small, 2 medium (default), 0 large, 1 larger
+  int ui_scale = 2;           // -1 small, 2 medium (default), 0 large, 3 larger (1, the old "larger", is read as 3)
   bool controls_free = false;  // optional controls without a card
   int music_look = 0;          // music: 0 cover and spectrum, 1 spectrum only, 2 cover only
   bool music_mono = false;     // music in black and white (its spectrum and light); colour by default
@@ -29,6 +30,7 @@ struct SettingsStore {
   bool home_covers = true;  // the home's recent files with their pictures ("continuar" apart); off: a list of words
   bool settings_examples = true;  // Settings shows each setting at work (a picture and a line); off: the settings alone
   bool mini_pinned = false;    // the mini player stays above other windows (the pin, chosen in it)
+  bool auto_next = true;  // (1.5, GitHub #25) a film's next episode starts by itself at the end (music always goes on)
   bool chapters = true;  // a film's chapters: the timeline's breaks, their list and Page Up / Page Down (a choice; on by default)
   bool sub_sync_auto = true;   // (1.4.2) the subtitle's sync: automatic (the default) or by hand
   // (1.4.2) the automatic's safety catch (sub_sync_cache.h): films in a row whose analysis broke
@@ -40,11 +42,18 @@ struct SettingsStore {
   std::string sub_sync_last_fail;
   bool sub_sync_resting = false;
   bool smooth_motion = false;  // films: frames blend at their changes where the screen's rate does not match (a choice)
+  bool online_auto = false;    // (1.5) subtitles looked for online on their own (the person's yes)
+  bool online_asked = false;   // (1.5) the notice that asks it was shown once
+  bool even_volume = false;    // films: loud sounds held down, the voice forward (the audio menu's "volume equilibrado", 1.5)
+  int even_where = 0;          // (1.5, 7/12) where it acts: EvenWhere (audio_mode.h); 0 "smart", what it always did
   bool loop = false;           // repeat the file (the dock's repeat button)
   bool loop_all = false;       // repeat the queue: after its last item, the first again
   bool shuffle = false;        // music: the list in a shuffled order
   bool ambient = true;      // ambient light behind the window
   double ambient_strength = 0.15;  // 0.05..1: starts soft, the person turns it up
+  // (1.5) the films' picture to start from ("imagem", "usar como padrão"): as the file is unless
+  // the person made another one every film's start. Written only when it is not the file's own
+  PictureSteps picture_default;
   bool resume = true;        // continue where a file was left
   // (1.4.2) "mostrar na tela inicial": only whether the home shows the list. Cue keeps everything
   // in any case (where each file was left, its tracks, its subtitle timing, the pictures): hiding
@@ -55,7 +64,30 @@ struct SettingsStore {
   // come back and the folder stays chosen). Written only once one is chosen
   std::string home_folder;
   bool home_folder_on = false;
-  std::string slang, alang;  // last subtitle / audio language picked by hand
+  // (until 1.5 a "slang"/"alang" here: the last subtitle / audio language picked by hand, for every
+  // file after it. 1.5 neither reads nor writes them: one pick, or one the sync made, turned every
+  // film to Spanish (Biel, 9/12). An old state.json keeps them until its next save, unread)
+  // (1.5, 9/12; Biel: a language chosen by hand "vale só para aquele filme e os próximos episódios
+  // da mesma série") a series' languages: its folder and its name ("twin peaks"), the subtitle's
+  // language read in it ("pt-BR"; "" none) and kind (0 plain, 1 forced, 2 for the deaf), whether one
+  // was chosen, and the sound's. Newest first
+  struct SeriesLang {
+    std::string key;
+    bool has_sub = false;
+    std::string slang;
+    int skind = 0;
+    std::string alang;
+    int64_t used = 0;
+  };
+  std::vector<SeriesLang> series_langs;
+  static constexpr size_t kSeriesLangs = 60;
+  // a film's series ("" a film on its own): its folder and the name before "S01E03"
+  static std::string series_key(const std::string& media_path);
+  const SeriesLang* series_for(const std::string& media_path) const;
+  SeriesLang* series_touch(const std::string& media_path, int64_t now);
+  // (1.5, QA) "none" chosen in an episode (the menu's row, or the switch turned off: S, the menu's
+  // switch, the phone's): the next episodes open without a subtitle. False for a film on its own
+  bool series_sub_none(const std::string& media_path, int64_t now);
   bool onboarded = false;     // the first-run welcome was seen (or skipped)
   std::string news_seen;      // the last version whose "saiu do forno" was shown ("" before 1.1)
   std::string news_closed;    // the last version whose "what's new" line was closed on the home
@@ -63,7 +95,7 @@ struct SettingsStore {
   std::string survey;         // the survey's invitation: "" not yet, "answered" or "declined" (never again)
   // interface language: "auto" follows Windows' display languages at every start; a tag
   // ("pt-BR", "en", "es", "fr", "zh-Hans") is the person's own choice and stays until changed.
-  // Independent of slang/alang (subtitle and audio tracks).
+  // Independent of the subtitle and audio tracks' languages.
   std::string language = "auto";
   // updates (GitHub releases): when the last check ran (unix seconds), what it found,
   // and a version the person chose to skip

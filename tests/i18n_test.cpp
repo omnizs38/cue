@@ -79,7 +79,8 @@ int main() {
     f << R"({"schema": 5, "prefs": {"ui_scale": 0, "ambient": false, "slang": "por", "alang": "eng"}, "session": {}, "media": []})";
     f.close();
     Store b; CHECK(b.load(path)); CHECK(b.language == "auto"); CHECK(b.ui_scale == 0 && !b.ambient);
-    CHECK(b.slang == "por" && b.alang == "eng");  // subtitle/audio track languages stay their own thing
+    // (the subtitle/audio languages for every film of 1.0 to 1.4.2: not read since 1.5, never written)
+    CHECK(b.json().find("\"slang\"") == std::string::npos && b.json().find("\"alang\"") == std::string::npos);
     std::ofstream g(path, std::ios::trunc);
     g << R"({"schema": 5, "prefs": {"language": "klingon"}})";
     g.close();
