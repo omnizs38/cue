@@ -16,7 +16,14 @@
 </div>
 
 <p align="center">
-  <img src="docs/readme/new.pt-BR.png" alt="Novo na 1.5: legendas achadas online no seu idioma, volume equilibrado, o próximo episódio sozinho e ajustes de imagem." width="100%">
+  <img src="docs/readme/subtitles.pt-BR.png" alt="Legendas online, novo na 1.5: achadas no seu idioma, do OpenSubtitles.com, escolhidas e sincronizadas." width="100%">
+</p>
+<p align="center">
+  <img src="docs/readme/volume.pt-BR.png" alt="Volume equilibrado, novo na 1.5: explosão baixa, fala clara." width="49.2%">
+  <img src="docs/readme/upnext.pt-BR.png" alt="A seguir, novo na 1.5: o próximo episódio toca sozinho." width="49.2%">
+</p>
+<p align="center">
+  <img src="docs/readme/picture.pt-BR.png" alt="Imagem, novo na 1.5: brilho, contraste, intensidade e nitidez." width="100%">
 </p>
 <p align="center">
   <img src="docs/readme/light.pt-BR.png" alt="Luz que acompanha a cena: iluminação ambiente, direto do vídeo." width="100%">

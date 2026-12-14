@@ -16,7 +16,14 @@
 </div>
 
 <p align="center">
-  <img src="docs/readme/new.en.png" alt="New in 1.5: subtitles found online in your language, balanced volume, the next episode by itself, and picture controls." width="100%">
+  <img src="docs/readme/subtitles.en.png" alt="Subtitles online, new in 1.5: found in your language, from OpenSubtitles.com, picked and synced for you." width="100%">
+</p>
+<p align="center">
+  <img src="docs/readme/volume.en.png" alt="Balanced volume, new in 1.5: explosions down, voices up." width="49.2%">
+  <img src="docs/readme/upnext.en.png" alt="Up next, new in 1.5: the next episode plays itself." width="49.2%">
+</p>
+<p align="center">
+  <img src="docs/readme/picture.en.png" alt="Picture, new in 1.5: brightness, contrast, intensity and sharpness." width="100%">
 </p>
 <p align="center">
   <img src="docs/readme/light.en.png" alt="Light that follows the scene: ambient lighting, straight from the video." width="100%">
