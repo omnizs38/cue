@@ -16,6 +16,9 @@
 </div>
 
 <p align="center">
+  <img src="docs/readme/new.pt-BR.png" alt="Novo na 1.5: legendas achadas online no seu idioma, volume equilibrado, o próximo episódio sozinho e ajustes de imagem." width="100%">
+</p>
+<p align="center">
   <img src="docs/readme/light.pt-BR.png" alt="Luz que acompanha a cena: iluminação ambiente, direto do vídeo." width="100%">
 </p>
 <p align="center">
@@ -30,10 +33,13 @@
 
 - Interface pixelada com dois estilos de controles e quatro tamanhos que acompanham a janela e o DPI da tela, até 8K.
 - Legendas com ajustes de fonte, tamanho, posição e sincronia.
+- **Novo na 1.5:** legendas online. Quando o filme não tem legenda no seu idioma, o Cue procura no [OpenSubtitles.com](https://www.opensubtitles.com), escolhe a melhor e acerta o tempo dela. Dá para escolher outra versão ou buscar de novo no menu da legenda.
+- **Novo na 1.5:** volume equilibrado. Explosões mais baixas e falas num nível só, em filmes, músicas ou nos dois.
+- **Novo na 1.5:** ajustes de imagem. Brilho, contraste, intensidade e nitidez, para um filme ou como padrão.
 - Iluminação ambiente que acompanha as cores da cena.
 - Reprodução de áudio com uma visualização de espectro pixelada que acompanha a música.
 - Janela única, posições salvas e prévias sob demanda na timeline.
-- A seguir: fila temporária de arquivos e pastas, a um clique na barra de controles e também no controle remoto.
+- A seguir: fila temporária de arquivos e pastas, a um clique na barra de controles e também no controle remoto. **Novo na 1.5:** o próximo episódio começa sozinho, e a fila mostra a temporada da pasta inteira, em ordem.
 - Oito idiomas, com seleção automática pelo Windows ou escolha manual.
 - Controle remoto no celular com uma rodinha de clique das antigas: pareia com QR code, sem instalar app. Modos de tempo, volume e a seguir.
 

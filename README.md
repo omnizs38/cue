@@ -16,6 +16,9 @@
 </div>
 
 <p align="center">
+  <img src="docs/readme/new.en.png" alt="New in 1.5: subtitles found online in your language, balanced volume, the next episode by itself, and picture controls." width="100%">
+</p>
+<p align="center">
   <img src="docs/readme/light.en.png" alt="Light that follows the scene: ambient lighting, straight from the video." width="100%">
 </p>
 <p align="center">
@@ -30,10 +33,13 @@
 
 - Minimal pixel interface with two control styles and four sizes that follow the window and the screen's DPI, up to 8K.
 - Subtitles with font, size, position, and timing controls.
+- **New in 1.5:** subtitles online. When a film has none in your language, Cue finds them on [OpenSubtitles.com](https://www.opensubtitles.com), picks the best one, and syncs it. Pick another version or search again from the subtitle menu.
+- **New in 1.5:** balanced volume. Quieter explosions and dialogue at one level, for films, music, or both.
+- **New in 1.5:** picture controls. Brightness, contrast, intensity, and sharpness, for one film or as your default.
 - Dynamic ambient lighting that follows the scene.
 - Audio-only playback with a pixel spectrum visualization that follows the music.
 - One window, saved playback positions, and on-demand timeline previews.
-- Up next: a temporary file/folder queue one click away in the control bar, shared with the phone remote.
+- Up next: a temporary file/folder queue one click away in the control bar, shared with the phone remote. **New in 1.5:** the next episode plays by itself, and the queue shows the folder's whole season in order.
 - Eight languages, selected automatically from Windows or changed in the app.
 - A phone remote with a throwback click wheel: pair with a QR code, no app to install. Time, volume and up next modes.
 
