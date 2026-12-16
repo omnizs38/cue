@@ -128,7 +128,7 @@ int main() {
   }
   // ── the place: exactly Cue's folder for the film ──
   {
-    const fs::path dir("/home/u/.cue/subtitles/0123456789abcdef/1234");
+    const fs::path dir = fs::temp_directory_path() / "cue-subtitles" / "0123456789abcdef" / "1234";
     assert(store_place_ok(dir / "Film.pt-BR.srt", dir)); ++n;
     assert(store_place_ok(dir / "Film.pt-BR.srt", fs::path(dir.string() + "/"))); ++n;
     assert(!store_place_ok(dir.parent_path() / "Film.pt-BR.srt", dir)); ++n;   // above

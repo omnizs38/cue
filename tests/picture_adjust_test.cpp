@@ -135,6 +135,7 @@ int main() {
       std::ifstream f(dir / "settings.json");
       std::stringstream text; text << f.rdbuf();
       assert(text.str().find("\"picture\"") == std::string::npos);
+      f.close();
       s.picture_default = {3, -2, 1, 6};
       s.save(dir / "settings.json");
     }

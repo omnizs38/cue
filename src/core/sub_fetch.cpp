@@ -587,6 +587,8 @@ std::filesystem::path name_beside(const std::filesystem::path& film, const std::
 }
 
 bool store_name_ok(const std::filesystem::path& file) {
+  if (file.has_root_name() && !file.has_root_directory()) return false;  // drive-relative on Windows ("a:stream.srt")
+  for (const auto& part : file) if (part == L".." || part == L".") return false;
   const std::wstring w = file.filename().wstring();
   if (w.empty() || w.size() > kMaxName || file.filename() != file.lexically_normal().filename()) return false;
   for (wchar_t c : w)
