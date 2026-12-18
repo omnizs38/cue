@@ -109,7 +109,8 @@ int main() {
       { assert(store_name_ok(fs::path(ok))); ++n; }
     for (const char* bad : {"x.srt.exe", "x.exe", "Film.exe.pt-BR.srt", "Film.pt-BR.lnk.srt", "Film.scr.srt", "film.ps1.srt",
                             "con.pt-BR.srt", "CON.srt", "nul.srt", "Aux .pt-BR.srt", "COM1.pt-BR.srt", "lpt9.srt", "com\xc2\xb9.srt",
-                            "conin$.srt", "a:stream.srt", "Film.pt-BR.srt:Zone.Identifier", "..\\x.srt", "a..b.srt", "..", ".",
+                            "conin$.srt", "a:stream.srt", "Film.pt-BR.srt:Zone.Identifier", "..\\x.srt", "../Film.pt-BR.srt",
+                            "./Film.pt-BR.srt", "folder/../Film.pt-BR.srt", "a..b.srt", "..", ".",
                             "film.pt-BR.srt.", "film.pt-BR.srt ", " film.srt", "film.srt\x01", "film\n.srt", "srt", "film.",
                             "film.txt", "film.sub", "film.html", "fi*lm.srt", "fi?lm.srt", "fi|lm.srt", "fi\"lm.srt", "fi<lm.srt"})
       { assert(!store_name_ok(fs::path(bad))); ++n; }
