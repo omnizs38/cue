@@ -84,9 +84,16 @@ int main() {
   again.save_frame(other, px, 512, 288);
   delete wait_result(hwnd, msg);
   assert(std::filesystem::exists(dir / thumb_file_name(normalize_path(other))));
+  // temp files from an interrupted write are removed too (the old fixed name and the per-process one)
+  {
+    std::ofstream(dir / (thumb_file_name(normalize_path(film)) + ".tmp")) << "x";
+    std::ofstream(dir / (thumb_file_name(normalize_path(film)) + "-4242-1337.tmp")) << "x";
+  }
   again.keep_only({film});
   Sleep(300);
   assert(std::filesystem::exists(jpg) && !std::filesystem::exists(dir / thumb_file_name(normalize_path(other))));
+  assert(!std::filesystem::exists(dir / (thumb_file_name(normalize_path(film)) + ".tmp")) &&
+         !std::filesystem::exists(dir / (thumb_file_name(normalize_path(film)) + "-4242-1337.tmp")));
   again.keep_only({});
   Sleep(300);
   assert(!std::filesystem::exists(jpg));

@@ -84,6 +84,9 @@ bool copy_trusted(const std::string& path);
 inline constexpr const char* kScratch = "sub-sync.tmp";
 inline constexpr const char* kScratchSamples[2] = {".a.pcm", ".b.pcm"};
 std::vector<std::string> scratch_leftovers();  // the names above, in Cue's folder
+// The samples and half-written answer of a per-process scratch base ("sub-sync-<pid>-<time>.tmp"),
+// not its final answer (the app reads and deletes that itself).
+bool scratch_leftover_name(const std::string& name);
 
 // Of the files found in the copies' folder (name, size, last written), the ones to delete: not
 // kept, or past kCopyBytes (the oldest first).

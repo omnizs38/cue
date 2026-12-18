@@ -30,12 +30,17 @@ int main() {
     put(dir / "sub-sync.tmp.a.pcm", 213 * 1024);
     put(dir / "sub-sync.tmp.b.pcm", 200 * 1024);
     put(dir / "sub-sync.tmp.part", 300);
+    put(dir / "sub-sync-4242-1337.tmp.a.pcm", 213 * 1024);
+    put(dir / "sub-sync-4242-1337.tmp.b.pcm", 200 * 1024);
+    put(dir / "sub-sync-4242-1337.tmp.part", 300);
   };
   auto others_there = [&] {
-    return fs::exists(dir / "sub-sync.tmp") && fs::exists(dir / "sub-sync-copy-0123456789abcdef.srt") &&
+    return fs::exists(dir / "sub-sync.tmp") && fs::exists(dir / "sub-sync-4242-1337.tmp") &&
+           fs::exists(dir / "sub-sync-copy-0123456789abcdef.srt") &&
            fs::exists(dir / "state.json") && fs::exists(dir / "subtitles" / "x.srt");
   };
-  put(dir / "sub-sync.tmp", 40);  // (the app's own answer: never the tidy's)
+  put(dir / "sub-sync.tmp", 40);  // (the app's own answers: never the tidy's)
+  put(dir / "sub-sync-4242-1337.tmp", 40);
   put(dir / "sub-sync-copy-0123456789abcdef.srt", 900);
   put(dir / "state.json", 25);
   fs::create_directories(dir / "subtitles");
@@ -53,13 +58,17 @@ int main() {
   WaitForSingleObject(held, INFINITE);
   assert(subsync_scratch::clear_leftovers(dir.wstring()) == 0);  // its files: left alone, at once
   assert(fs::exists(dir / "sub-sync.tmp.a.pcm") && fs::exists(dir / "sub-sync.tmp.b.pcm") && fs::exists(dir / "sub-sync.tmp.part"));
+  assert(fs::exists(dir / "sub-sync-4242-1337.tmp.a.pcm") && fs::exists(dir / "sub-sync-4242-1337.tmp.b.pcm") &&
+         fs::exists(dir / "sub-sync-4242-1337.tmp.part"));
   assert(others_there());
 
   // the helper ends in the middle (its lock abandoned): its leftovers go, nothing else
   SetEvent(go);
   helper.join();
-  assert(subsync_scratch::clear_leftovers(dir.wstring()) == 3);
+  assert(subsync_scratch::clear_leftovers(dir.wstring()) == 6);
   assert(!fs::exists(dir / "sub-sync.tmp.a.pcm") && !fs::exists(dir / "sub-sync.tmp.b.pcm") && !fs::exists(dir / "sub-sync.tmp.part"));
+  assert(!fs::exists(dir / "sub-sync-4242-1337.tmp.a.pcm") && !fs::exists(dir / "sub-sync-4242-1337.tmp.b.pcm") &&
+         !fs::exists(dir / "sub-sync-4242-1337.tmp.part"));
   assert(others_there());
 
   // nothing to clear: nothing happens; and a lock that is free again is taken by the next helper
@@ -81,7 +90,7 @@ int main() {
     CloseHandle(took);
     CloseHandle(done);
   }
-  assert(subsync_scratch::clear_leftovers(dir.wstring()) == 3);  // (let go: cleared)
+  assert(subsync_scratch::clear_leftovers(dir.wstring()) == 6);  // (let go: cleared)
   assert(others_there());
 
   fs::remove_all(dir);

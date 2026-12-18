@@ -269,7 +269,7 @@ void TrackMixFinder::run() {
     else if (cloud_only_attributes(attrs)) a->why = "the file is only in the cloud";
     else if (!local) a->why = "not on this PC's disks";
     else {
-      const std::wstring result = folder_ + L"\\sound-mix.tmp";
+      const std::wstring result = folder_ + L"\\sound-mix" + process_file_suffix() + L".tmp";
       DeleteFileW(result.c_str());
       std::wstring spec;
       for (size_t i = 0; i < job->ids.size(); ++i) spec += (i ? L"," : L"") + std::to_wstring((long long)job->ids[i]);

@@ -10,6 +10,7 @@
 #pragma once
 #include <windows.h>
 
+#include <filesystem>
 #include <string>
 
 #include "../core/sub_sync_cache.h"
@@ -50,6 +51,19 @@ inline int clear_leftovers(const std::wstring& folder) {
   for (const std::string& name : subsync::scratch_leftovers()) {
     const std::wstring path = folder + L"\\" + std::wstring(name.begin(), name.end());  // (plain ASCII)
     gone += DeleteFileW(path.c_str()) ? 1 : 0;
+  }
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(std::filesystem::path(folder), ec), end; !ec && it != end; it.increment(ec)) {
+    const std::wstring w = it->path().filename().wstring();
+    std::string name;
+    bool ascii = true;
+    for (wchar_t c : w) {
+      if (c > 0x7f) { ascii = false; break; }
+      name.push_back((char)c);
+    }
+    std::error_code file_ec;
+    if (ascii && subsync::scratch_leftover_name(name) && it->is_regular_file(file_ec))
+      gone += DeleteFileW(it->path().c_str()) ? 1 : 0;
   }
   return gone;
 }

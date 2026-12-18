@@ -335,7 +335,7 @@ void fetch_async(HWND hwnd, UINT msg, uint64_t gen, size_t index, int64_t file_i
           // (1.5, 12/12) the last gate: a subtitle's name in exactly Cue's folder for it, no folder
           // on the way a link to somewhere else, and the text Cue wrote again still a subtitle
           ok = !p.empty() && sub_fetch::store_place_ok(p, dir) && plain_chain(dir, fs::path(store_dir).parent_path().parent_path()) &&
-               sub_fetch::accept(d.subtitle->text).has_value() && write_whole_file(p, d.subtitle->text);
+               sub_fetch::accept(d.subtitle->text).has_value() && write_whole_file(p, d.subtitle->text, process_file_suffix() + L".tmp");
           if (!ok && !p.empty()) trace_refused = true;
         }
         if (ok) {

@@ -216,6 +216,7 @@ int main(int, char** argv) {
     assert(creates == 1 && sound.find("helper_job::create()") < sound.find("CreateProcessW(") &&
            sound.find("AssignProcessToJobObject") < sound.find("ResumeThread(pi.hThread)")); ++n;
     assert(sound.find("cloud_only_attributes(attrs)") != std::string::npos && sound.find("DRIVE_FIXED || kind == DRIVE_REMOVABLE") != std::string::npos); ++n;
+    assert(sound.find("L\"\\\\sound-mix\" + process_file_suffix() + L\".tmp\"") != std::string::npos); ++n;
     assert(main.find("if (args[i + 3] == \"mix\") return sound_mix_main(") != std::string::npos); ++n;
     // only while the person has not chosen: no saved choice, the first track still alone
     assert(app.find("!amix_ && play_.in.aid == w.parts[0] && (!r || r->aid < 0)") != std::string::npos); ++n;

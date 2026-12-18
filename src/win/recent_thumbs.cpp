@@ -267,7 +267,7 @@ void RecentThumbs::prune(const std::filesystem::path& dir, const std::vector<std
   for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
     const auto name = narrow(it->path().filename().wstring());
     const bool ours = name.size() == 20 && name.compare(16, 4, ".jpg") == 0;
-    const bool tmp = name.size() == 24 && name.compare(16, 8, ".jpg.tmp") == 0;
+    const bool tmp = name.size() >= 24 && name.compare(16, 4, ".jpg") == 0 && name.ends_with(".tmp");
     if ((ours && !keep.count(name)) || tmp) { std::error_code e2; std::filesystem::remove(it->path(), e2); }
   }
 }

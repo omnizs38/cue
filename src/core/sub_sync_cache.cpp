@@ -96,6 +96,22 @@ std::vector<std::string> scratch_leftovers() {
   return {base + kScratchSamples[0], base + kScratchSamples[1], base + ".part"};
 }
 
+bool scratch_leftover_name(const std::string& name) {
+  const std::string pre = "sub-sync-";
+  if (name.rfind(pre, 0) != 0) return false;
+  size_t i = pre.size();
+  auto digits = [&] {
+    const size_t b = i;
+    while (i < name.size() && name[i] >= '0' && name[i] <= '9') ++i;
+    return i > b;
+  };
+  if (!digits() || i >= name.size() || name[i] != '-') return false;
+  ++i;
+  if (!digits()) return false;
+  const std::string rest = name.substr(i);
+  return rest == ".tmp.a.pcm" || rest == ".tmp.b.pcm" || rest == ".tmp.part";
+}
+
 std::vector<std::string> copies_to_delete(const std::vector<FoundCopy>& found, const std::vector<std::string>& keep) {
   std::vector<std::string> del;
   std::vector<const FoundCopy*> kept;

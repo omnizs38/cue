@@ -165,8 +165,9 @@ int main() {
     const std::string fetch = body(online, "void fetch_async(");
     const size_t gate = fetch.find("sub_fetch::store_place_ok(p, dir)");
     assert(gate != std::string::npos); ++n;
-    assert(fetch.find("plain_chain(dir,", gate) < fetch.find("write_whole_file(p, d.subtitle->text)", gate)); ++n;
-    assert(fetch.find("sub_fetch::accept(d.subtitle->text).has_value()", gate) < fetch.find("write_whole_file(p, d.subtitle->text)", gate)); ++n;
+    const char* write = "write_whole_file(p, d.subtitle->text, process_file_suffix() + L\".tmp\")";
+    assert(fetch.find("plain_chain(dir,", gate) < fetch.find(write, gate)); ++n;
+    assert(fetch.find("sub_fetch::accept(d.subtitle->text).has_value()", gate) < fetch.find(write, gate)); ++n;
     assert(fetch.find("sub_fetch::name_beside(") != std::string::npos); ++n;  // (Cue's name, never the server's)
     const std::string file = body(online, "static Reply fetch_file(const std::string& link) {");
     assert(file.find("sub_fetch::link_allowed(link)") != std::string::npos && file.find("sub_fetch::kMaxBytes") != std::string::npos); ++n;
