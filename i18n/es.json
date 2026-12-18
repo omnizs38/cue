@@ -557,13 +557,13 @@
   "survey.no": "no, gracias",
   "tip.shuffle": "aleatorio",
   "tip.shuffle_on": "aleatorio: activado",
-  "news.title_2": "recién horneado",
-  "news.title_3": "recién impreso",
-  "news.title_4": "acaba de llegar",
-  "news.title_5": "nuevo a estrenar",
-  "news.title_6": "fresco del día",
-  "news.title_7": "directo del horno",
-  "news.title_8": "novedades calientes",
-  "news.title_9": "recién hecho",
-  "news.title_10": "aún caliente"
+  "news.title_2": "Recién salido del horno",
+  "news.title_3": "Acaba de salir",
+  "news.title_4": "A la última",
+  "news.title_5": "Todo lo más interesante",
+  "news.title_6": "Ahora mismo",
+  "news.title_7": "Hemos cogido el ritmo",
+  "news.title_8": "Os presentamos la novedad",
+  "news.title_9": "¡Buen viaje!",
+  "news.title_10": "A todo volumen"
 }

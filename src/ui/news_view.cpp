@@ -80,6 +80,15 @@ void NewsView::layout() {
   const double CW = std::max(60.0, std::min(W - 32, 540.0));
   auto R = [&](double x, double y, double ww, double hh) { return Rect(x * s, y * s, ww * s, hh * s); };
   ts_ = std::max(2 * s, std::round(2.5 * s));
+  // A longer release heading steps down until it fits beside its version badge.
+  {
+    const double vs = 2 * s;
+    const double badge = text_w(version, vs) + std::lround(12 * s);
+    const double gap = std::lround(10 * s);
+    const double avail = std::max(40.0, (double)w - 16 * s - badge - gap);
+    const std::string head = heading();
+    while (ts_ > 2 * s && text_w(head, ts_) > avail) ts_ -= 1;
+  }
   // three cards side by side while each keeps room for its words; one column in a narrow window
   double cw3 = (CW - 2 * kGap) / 3;
   cols_ = cw3 >= 148 ? 3 : 1;

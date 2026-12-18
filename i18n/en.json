@@ -557,13 +557,13 @@
   "survey.no": "no thanks",
   "tip.shuffle": "shuffle",
   "tip.shuffle_on": "shuffle: on",
-  "news.title_2": "hot off the press",
-  "news.title_3": "freshly baked",
-  "news.title_4": "just arrived",
-  "news.title_5": "brand new",
-  "news.title_6": "fresh from the stove",
-  "news.title_7": "served fresh",
-  "news.title_8": "just released",
-  "news.title_9": "fresh batch",
-  "news.title_10": "still warm"
+  "news.title_2": "Hot off the press",
+  "news.title_3": "Just released",
+  "news.title_4": "Brand new",
+  "news.title_5": "All the best stuff",
+  "news.title_6": "Right now",
+  "news.title_7": "We've got the groove",
+  "news.title_8": "Check out the new release",
+  "news.title_9": "Enjoy the ride",
+  "news.title_10": "Turn it up full volume"
 }

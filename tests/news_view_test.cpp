@@ -35,6 +35,12 @@ int main() {
     assert(v.heading() != a && v.heading() == v.heading());
     v.version = "";
     assert(v.heading() == tr(str::news_title));
+    for (int minor = 0; minor < 10; ++minor) {
+      v.version = "1." + std::to_string(minor);
+      v.set_size(608, 1080, 2);
+      const int badge = text_w(v.version, 2 * v.s) + (int)std::lround(12 * v.s);
+      assert(text_w(v.heading(), v.ts_) + (int)std::lround(10 * v.s) + badge <= 608);
+    }
   }
   i18n::set_language(i18n::Lang::PtBR);
   for (auto [W, H, S] : {std::tuple{1280, 720, 1.5}, std::tuple{1920, 1080, 2.0}, std::tuple{3840, 2160, 4.5}, std::tuple{800, 520, 1.0}}) {
