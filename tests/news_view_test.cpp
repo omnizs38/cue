@@ -8,6 +8,7 @@
 #include "../src/core/version.h"
 #include <cassert>
 #include <cstdio>
+#include <set>
 
 static void run(NewsView& v, double& t, double secs, Canvas* c = nullptr, int* drawn = nullptr) {
   for (double k = 0; k < secs; k += 1 / 60.0) {
@@ -18,6 +19,23 @@ static void run(NewsView& v, double& t, double secs, Canvas* c = nullptr, int* d
 }
 
 int main() {
+  // ten headings, one per release in turn (the same version stays the same on every frame)
+  for (int lang = 0; lang < i18n::kLangCount; ++lang) {
+    i18n::set_language((i18n::Lang)lang);
+    NewsView v;
+    std::set<std::string> seen;
+    for (int minor = 0; minor < 10; ++minor) {
+      v.version = "1." + std::to_string(minor);
+      const std::string h = v.heading();
+      assert(!h.empty() && seen.insert(h).second);
+    }
+    v.version = "1.5";
+    const std::string a = v.heading();
+    v.version = "1.6";
+    assert(v.heading() != a && v.heading() == v.heading());
+    v.version = "";
+    assert(v.heading() == tr(str::news_title));
+  }
   i18n::set_language(i18n::Lang::PtBR);
   for (auto [W, H, S] : {std::tuple{1280, 720, 1.5}, std::tuple{1920, 1080, 2.0}, std::tuple{3840, 2160, 4.5}, std::tuple{800, 520, 1.0}}) {
     NewsView v;

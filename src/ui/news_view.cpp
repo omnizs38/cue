@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 #include "../core/i18n.h"
 #include "light.h"
@@ -45,7 +46,19 @@ int cps(const std::string& s) {
   for (size_t i = 0; i < s.size();) { next_cp(s, i); ++n; }
   return n;
 }
+// One heading per release, cycling through the ten variants; a version that cannot be read
+// keeps the first.
+str::Id heading_for(const std::string& version) {
+  static constexpr str::Id kTitles[] = {
+      str::news_title, str::news_title_2, str::news_title_3, str::news_title_4, str::news_title_5,
+      str::news_title_6, str::news_title_7, str::news_title_8, str::news_title_9, str::news_title_10};
+  unsigned major = 0, minor = 0, patch = 0;
+  if (std::sscanf(version.c_str(), "%u.%u.%u", &major, &minor, &patch) < 2) return kTitles[0];
+  return kTitles[(major + minor + patch) % (unsigned)(sizeof kTitles / sizeof kTitles[0])];
+}
 }  // namespace
+
+std::string NewsView::heading() const { return tr(heading_for(version)); }
 
 void NewsView::set_size(int w_, int h_, double s_) {
   if (w_ <= 0 || h_ <= 0) return;
@@ -282,7 +295,7 @@ void NewsView::draw_heading(Canvas& c, double now) const {
   const Palette& p = P();
   const int u = std::max(1, (int)std::lround(s));
   const double t = entrance_t(now);
-  const std::string head = tr(str::news_title);
+  const std::string head = heading();
   const double vs = 2 * s;
   const int hw = text_w(head, ts_);
   const int badge_w = text_w(version, vs) + (int)std::lround(12 * s), gap = (int)std::lround(10 * s);

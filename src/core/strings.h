@@ -543,6 +543,15 @@ enum Id : uint16_t {
   survey_no,
   tip_shuffle,
   tip_shuffle_on,
+  news_title_2,
+  news_title_3,
+  news_title_4,
+  news_title_5,
+  news_title_6,
+  news_title_7,
+  news_title_8,
+  news_title_9,
+  news_title_10,
   kCount
 };
 }  // namespace str

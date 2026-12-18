@@ -556,5 +556,14 @@
   "survey.answer": "answer",
   "survey.no": "no thanks",
   "tip.shuffle": "shuffle",
-  "tip.shuffle_on": "shuffle: on"
+  "tip.shuffle_on": "shuffle: on",
+  "news.title_2": "hot off the press",
+  "news.title_3": "freshly baked",
+  "news.title_4": "just arrived",
+  "news.title_5": "brand new",
+  "news.title_6": "fresh from the stove",
+  "news.title_7": "served fresh",
+  "news.title_8": "just released",
+  "news.title_9": "fresh batch",
+  "news.title_10": "still warm"
 }

@@ -556,5 +556,14 @@
   "survey.answer": "répondre",
   "survey.no": "non merci",
   "tip.shuffle": "aléatoire",
-  "tip.shuffle_on": "aléatoire : activé"
+  "tip.shuffle_on": "aléatoire : activé",
+  "news.title_2": "chaud devant",
+  "news.title_3": "fraîchement préparé",
+  "news.title_4": "tout chaud",
+  "news.title_5": "nouveau à la carte",
+  "news.title_6": "droit sorti du four",
+  "news.title_7": "frais du jour",
+  "news.title_8": "la fournée du jour",
+  "news.title_9": "tout frais",
+  "news.title_10": "encore tiède"
 }

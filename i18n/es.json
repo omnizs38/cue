@@ -556,5 +556,14 @@
   "survey.answer": "responder",
   "survey.no": "no, gracias",
   "tip.shuffle": "aleatorio",
-  "tip.shuffle_on": "aleatorio: activado"
+  "tip.shuffle_on": "aleatorio: activado",
+  "news.title_2": "recién horneado",
+  "news.title_3": "recién impreso",
+  "news.title_4": "acaba de llegar",
+  "news.title_5": "nuevo a estrenar",
+  "news.title_6": "fresco del día",
+  "news.title_7": "directo del horno",
+  "news.title_8": "novedades calientes",
+  "news.title_9": "recién hecho",
+  "news.title_10": "aún caliente"
 }

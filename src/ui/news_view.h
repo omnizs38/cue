@@ -80,6 +80,7 @@ struct NewsView : SceneView {
   struct Spark { double x, y, vx, vy, t0, life; int big; };
   std::vector<Spark> sparks_;
   void layout();
+  std::string heading() const;
   void release();
   void make_card_light(int i);
   int hit(int x, int y) const;
