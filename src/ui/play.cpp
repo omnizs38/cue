@@ -2418,11 +2418,29 @@ void PlayView::layout_rows() {
   if (panel_ != Panel::More || more_collapsed_) W = std::min(W, std::max(80, (int)(w_ / s)));
   // Settings' interface row names what is chosen ("medium · without background"); in a window too
   // narrow for that it names the size alone, then nothing (the page a step deeper says it all)
-  for (auto& r : rows_) if (r.id == R_INTERFACE) {
-    auto need = [&] { return 26 + text_w(r.label, 1) + 10 + (r.right.empty() ? 0 : text_w(r.right, 1) + 10) + 12; };
-    r.right = interface_value(in, !music_small_window());  // (whole again: a wider window may hold it now)
-    if (need() > W) r.right = interface_value(in, false);
-    if (need() > W) r.right.clear();
+  auto fit_interface = [&](int width) {
+    for (auto& r : rows_) if (r.id == R_INTERFACE) {
+      auto need = [&] { return 26 + text_w(r.label, 1) + 10 + (r.right.empty() ? 0 : text_w(r.right, 1) + 10) + 12; };
+      r.right = interface_value(in, !music_small_window());  // (whole again: a wider window may hold it now)
+      if (need() > width) r.right = interface_value(in, false);
+      if (need() > width) r.right.clear();
+    }
+  };
+  fit_interface(W);
+  // Over the home with the picture beside the rows: narrow the sheet to the room beside the column
+  // before lowering its pixels, then fall back to the picture on top if the rows would not fit.
+  if (settings_across() && pic_side() && column_.w > 0) {
+    const int room = across_room_w(s);
+    const int fit = room > 0 ? (int)std::floor((double)room / s) - kSettingsSide : 0;
+    if (fit >= 80 && fit < W) {
+      const int previous = W;
+      W = fit;
+      fit_interface(W);
+      if (rows_need_w() > W) {
+        W = previous;
+        fit_interface(W);
+      }
+    }
   }
   // Settings in a window too short for its picture on top: the picture beside the rows, on the left
   const int side = pic_side() ? kSettingsSide : 0;
@@ -2557,20 +2575,15 @@ void PlayView::layout_rows() {
     // the examples were gone; beside, they are back as they were, the rows in their place)
     // (over the home: the stages beside first, see kHomeStages)
     while (next < 8 && kSettingsStages[next][0] == 1 && (settings_no_side_ || wide > across_room_w(s))) next = settings_next(next);
-    // (1.4.2, Biel 26/11) over the home, the sheet across leaving its stages (too short or too
-    // narrow for them): first without the rows' air, then in smaller pixels, the same sheet, down
-    // to the smallest interface size's; only then it turns into a column, once, in its own pixels.
-    // Dropping the picture instead let a window a step smaller (where the interface itself steps
-    // down) hold the sheet again: across, column, across as the window shrank. The pixels a sheet
-    // needs only shrink with the window, so once it has turned it stays turned
+    // over the home, the sheet across leaving its stages (too short or too narrow for them):
+    // first without the rows' air, then the picture on top or the settings alone, in the home's
+    // own pixels (a smaller sheet just to keep the picture beside it made the menu 1.5 px beside
+    // the home's 2 at 125% in a restored window)
     if (settings_across() && settings_side_ && !settings_no_side_ && kSettingsStages[next][0] != 1) {
       if (breath > 0 && !settings_breathless_ && in.settings_examples) {
         settings_breathless_ = true;
         next = settings_first();
-      } else if (px_down(s) >= std::max(1.0, in.home_floor_s) - 1e-9 && s > 1) {
-        panel_fit_ = px_down(s);
-        next = settings_first();
-      } else panel_fit_ = 0;  // (the column, in the pixels it was opened in)
+      } else panel_fit_ = 0;  // (the column, in the pixels it was opened in; never smaller than the home's UI)
       settings_stage(next);
       build_rows();
       layout_rows();

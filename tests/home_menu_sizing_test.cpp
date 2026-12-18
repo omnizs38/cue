@@ -4,11 +4,14 @@
 // and only then where to stand. Now, with the list, it opens beside the home's column (the eyes and
 // their two lines), its rows on the left and its picture on the right, over the list, which stays
 // dimmed under it (Biel's drawing, 26/11); it is measured for the room it has there, and laid out
-// mid-drag exactly as it will be on release. Smaller windows get a smaller sheet, down to the
-// smallest interface size's pixel, and only then a column. As the window shrinks (or grows):
+// mid-drag exactly as it will be on release. The rows narrow to the room first (the interface
+// row's value shortens as on its page); if even they do not fit, the picture goes on top or the
+// settings stand alone, in the home's own pixels (it never shrinks the sheet below that to keep
+// the picture: 125% in a restored window used to step down to 1.5 px beside the home's 2 px).
+// As the window shrinks (or grows):
 //  - beside the column it stays, but in the smallest windows, where it rises from the line;
-//  - across turns into a column shrinking, and back growing, never the other way;
-//  - across, never in pixels under the floor (PlayInput::home_floor_s);
+//  - the picture beside/on top turns off before the sheet would shrink; it never draws under
+//    the home's pixel scale (PlayInput::home_floor_s);
 //  - never over the line, nor over the eyes while beside them;
 //  - the menu is never roomier in a smaller window (bigger pixels, the picture back, taller), and
 //    none of these goes the other way, but where the interface or the eyes step down a size (the
@@ -124,14 +127,25 @@ int main() {
         ++same;
       }
     }
-  // in an ordinary window it opens beside the column, across (the picture on the right of the rows),
-  // its middle on the column's
+  // in an ordinary window it opens beside the column in the home's own pixels, its middle on the
+  // column's (its picture beside the rows where they fit at that size, else on top/alone)
   for (auto sc : screens) for (int choice : {-1, 2, 0, 3}) {
-    Rig g(sc.dpi, sc.w, sc.h * 9 / 10, choice);
-    const State st = g.size(sc.w, sc.h * 9 / 10, ui_scale(sc.dpi, sc.w, sc.h * 9 / 10, choice), false);
-    assert(st.across && st.where == 0);
+    const int h = sc.h * 9 / 10;
+    const double live = ui_scale(sc.dpi, sc.w, h, choice);
+    Rig g(sc.dpi, sc.w, h, choice);
+    const State st = g.size(sc.w, h, live, false);
+    assert(st.where == 0 && st.px == live);
     const Rect col = g.hv.settings_column();
-    assert(std::abs((st.r.y + st.r.h / 2) - (col.y + col.h / 2)) <= 1 || st.r.y <= (int)(40 * g.p.s_) || st.r.b() >= sc.h * 9 / 10 - (int)(10 * g.p.s_));
+    assert(std::abs((st.r.y + st.r.h / 2) - (col.y + col.h / 2)) <= 1 || st.r.y <= (int)(40 * g.p.s_) || st.r.b() >= h - (int)(10 * g.p.s_));
+  }
+  // a restored 1280 x 720 window at 125% and above: the sheet keeps the home's pixels beside the
+  // column (at 125/150% with its picture beside; larger sizes may move the picture, never shrink it)
+  for (unsigned dpi : {120u, 144u, 168u, 192u}) {
+    const double live = ui_scale(dpi, 1280, 720, 2);
+    Rig g(dpi, 1280, 720, 2);
+    const State st = g.size(1280, 720, live, false);
+    assert(st.px == live && st.where == 0);
+    if (dpi <= 144) assert(st.across);
   }
   // the "i" glide (the picture coming in, the menu widening): the picture's pane beside the header
   // keeps its top edge the whole way (it was left out with the header's band and popped in at the

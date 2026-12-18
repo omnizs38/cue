@@ -126,11 +126,10 @@ inline double ui_scale(unsigned dpi, int cw, int ch, int choice) {
   if (small_size(choice)) return small_of(ui_scale_steps(dpi, cw, ch, kDefaultUiSize));
   return ui_scale_steps(dpi, cw, ch, choice);
 }
-// The smallest pixel the home's Settings, a sheet across, may take before it turns into a column
-// (PlayInput::home_floor_s): the smallest interface size's on this screen. As it was for the sizes
-// the rule above leaves alone; at the small size, never over that size's own pixel at the reference
-// window (at 175% the small size is 1.5 there, under the floor's 2: the sheet turned into a column
-// at once)
+// The smallest pixel the home's Settings, a sheet across, may take (PlayInput::home_floor_s): the
+// smallest interface size's on this screen. As it was for the sizes the rule above leaves alone;
+// at the small size, never over that size's own pixel at the reference window (at 175% the small
+// size is 1.5 there, under the floor's 2)
 inline double home_floor_scale(unsigned dpi, int choice) {
   const double was = ui_base_scale_steps(dpi, -1);
   return small_size(choice) ? std::min(was, ui_base_scale(dpi, -1)) : was;

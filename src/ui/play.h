@@ -26,8 +26,9 @@ struct PlayInput {
   // go, but the menus are laid out in the one the window will have then (0: not sizing), so they
   // fit the window as it is at every step, as if opened at that size
   double sizing_s = 0, sizing_base = 0;
-  // (1.4.2, Biel 26/11) the smallest pixel the home's Settings, a sheet across, may take before it
-  // turns into a column instead: the smallest interface size's, on this screen (0: no floor)
+  // (1.4.2, Biel 26/11) the smallest pixel the home's Settings, a sheet across, may take: the
+  // smallest interface size's, on this screen (0: no floor). It keeps the home's own pixels now,
+  // moving the picture on top or alone instead of shrinking the sheet.
   double home_floor_s = 0;
   // (1.5, Biel 8/12) the small and the standard interface sizes: from 2 up, whole art px only
   // (whole_size in ui_scale.h), in the menus and lists that step down from the interface's own
